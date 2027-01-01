@@ -29,11 +29,9 @@ Or build from source:
 cargo build --release -p nisse -p nisse-static-site-wrapper -p notes
 ```
 
-## DNS & Firewall Setup
+## DNS Setup
 
-Before running `nisse serve --domain example.com`, point your domain at your VPS and allow inbound TCP ports **`80`** and **`443`** (plus `22` for SSH).
-
-### Required DNS records
+Before running `nisse serve --domain example.com`, point your domain at your VPS:
 
 | Type | Name | Value | Purpose |
 | :--- | :--- | :--- | :--- |
