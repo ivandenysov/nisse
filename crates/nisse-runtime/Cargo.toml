@@ -1,8 +1,12 @@
 [package]
 name = "nisse-runtime"
+description = "Deploy, pre-deploy health check, rollback, and online SQLite backup orchestrator for nisse"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords = ["self-hosted", "deployment", "sqlite", "gvisor"]
+categories = ["web-programming", "development-tools"]
 
 [dependencies]
 anyhow.workspace = true

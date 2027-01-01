@@ -57,6 +57,9 @@ enum Commands {
         /// Enable automatic Let's Encrypt TLS via TLS-ALPN-01 (requires --domain)
         #[arg(long)]
         tls: bool,
+        /// Companion HTTP -> HTTPS 308 redirect port when --tls is enabled (0 disables redirect)
+        #[arg(long, default_value_t = 80)]
+        http_port: u16,
         /// Contact email for Let's Encrypt ACME registration
         #[arg(long)]
         acme_email: Option<String>,
@@ -209,6 +212,7 @@ async fn main() -> Result<()> {
             port,
             domain,
             tls,
+            http_port,
             acme_email,
             acme_staging,
         } => {
@@ -238,13 +242,33 @@ async fn main() -> Result<()> {
                 tls,
             });
 
+            // Create live ACME SAN domain watch channel when --tls is enabled
+            let (cert_domains_tx, cert_domains_rx) = if tls {
+                let base = domain
+                    .as_deref()
+                    .context("--tls requires --domain <domain>")?;
+                let slugs: Vec<String> = db
+                    .list_apps()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|a| a.slug)
+                    .collect();
+                let initial = tls::compute_cert_domains(base, &slugs);
+                let (tx, rx) = tokio::sync::watch::channel(initial);
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+
             // Spawn local CLI IPC socket server
             let ipc_paths = paths.clone();
             let ipc_runtime = runtime.clone();
             let ipc_metrics = metrics.clone();
             let ipc_meta = meta.clone();
             tokio::spawn(async move {
-                if let Err(err) = serve_ipc(ipc_paths, ipc_runtime, ipc_metrics, ipc_meta).await {
+                if let Err(err) =
+                    serve_ipc(ipc_paths, ipc_runtime, ipc_metrics, ipc_meta, cert_domains_tx).await
+                {
                     tracing::error!(error = %err, "IPC server terminated");
                 }
             });
@@ -253,6 +277,7 @@ async fn main() -> Result<()> {
                 routes,
                 metrics,
                 base_domain: domain.clone(),
+                tls,
             };
             let addr = SocketAddr::new(bind, listen_port);
 
@@ -262,21 +287,20 @@ async fn main() -> Result<()> {
             let serve_fut = async move {
                 if tls {
                     let base = domain.context("--tls requires --domain <domain>")?;
-                    let mut cert_domains = vec![base.clone()];
-                    if let Ok(apps) = db.list_apps() {
-                        for a in apps {
-                            cert_domains.push(format!("{}.{base}", a.slug));
-                        }
+                    let rx = cert_domains_rx.expect("watch channel initialized for --tls");
+                    if http_port != 0 {
+                        let redir_addr = SocketAddr::new(bind, http_port);
+                        let redir_base = base.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) =
+                                tls::serve_http_redirect(redir_addr, redir_base, listen_port).await
+                            {
+                                tracing::error!(error = %err, "HTTP redirect server failed");
+                            }
+                        });
                     }
-                    tls::serve_https_acme(
-                        addr,
-                        cert_domains,
-                        acme_email,
-                        !acme_staging,
-                        &paths,
-                        proxy_state,
-                    )
-                    .await
+                    tls::serve_https_acme(addr, rx, acme_email, !acme_staging, &paths, proxy_state)
+                        .await
                 } else {
                     tls::serve_http(addr, proxy_state).await
                 }

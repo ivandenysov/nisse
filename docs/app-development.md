@@ -63,9 +63,22 @@ Every app runs inside a hardened gVisor (`runsc --platform=systrap`) sandbox:
 - **Networking**: Sandboxes run with `--network=none` and serve incoming HTTP requests exclusively over `/run/nisse/app.sock`.
 - **Logging**: Write logs to `stdout` / `stderr`; `nisse` timestamps, rotates, and persists them to `nisse logs <slug> [-f]`.
 
-## Reference Example
+## Packaging a Static Site
 
-See [`examples/notes`](../examples/notes) for a complete, minimal Rust app implementing this contract:
+To deploy a static blog or site (HTML, CSS, JS, images, nested folders) as a single `nisse` binary, copy [`examples/static-site`](../examples/static-site), replace the contents of `site/` with your files, and compile:
+
+```bash
+cargo build --release -p static-site
+nisse app create www
+nisse deploy www target/release/static-site
+```
+
+It embeds the entire `site/` directory at compile time via `rust-embed`, sets MIME types via `mime_guess`, supports `ETag` (`304 Not Modified`), handles directory index URLs (`/post` → `308` `/post/` → `post/index.html`), and responds `200 OK` on `/health`.
+
+## Reference Examples
+
+- [`examples/static-site`](../examples/static-site) — Single-binary embedded static asset server (`rust-embed` + `axum`).
+- [`examples/notes`](../examples/notes) — Minimal Rust + SQLite web app with embedded HTML/JS:
 
 ```bash
 cargo build --release -p notes

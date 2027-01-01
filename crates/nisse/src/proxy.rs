@@ -2,7 +2,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::header::{HeaderValue, CONNECTION, HOST, RETRY_AFTER, UPGRADE};
+use hyper::header::{HeaderValue, CONNECTION, HOST, LOCATION, RETRY_AFTER, UPGRADE};
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use nisse_runtime::{MetricsRegistry, RouteState, RoutingTable};
@@ -13,37 +13,73 @@ use tracing::{debug, warn};
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostTarget {
+    App(String),
+    RedirectApex { location_host: String },
+}
+
 #[derive(Clone)]
 pub struct ProxyState {
     pub routes: RoutingTable,
     pub metrics: MetricsRegistry,
     pub base_domain: Option<String>,
+    pub tls: bool,
 }
 
 impl ProxyState {
-    /// Extracts the app slug from the HTTP `Host` header:
-    /// - `<slug>.<base_domain>` when `base_domain` is configured
-    /// - `<slug>.localhost` (with optional `:port`) for local development
-    pub fn resolve_slug(&self, host_header: &str) -> Option<String> {
-        let host = host_header
-            .split(':')
-            .next()
-            .unwrap_or(host_header)
-            .trim()
-            .to_ascii_lowercase();
+    /// Resolves the HTTP `Host` header into either a target app slug or a `308` redirect
+    /// from `www.<domain>` to the canonical apex `<domain>`.
+    ///
+    /// Rules (`app name === subdomain`, with `www` as the sole special case):
+    /// - `<base_domain>` -> app `www`
+    /// - `www.<base_domain>` -> 308 redirect to `<base_domain>`
+    /// - `<slug>.<base_domain>` -> app `<slug>`
+    /// - `localhost[:port]` -> app `www`
+    /// - `www.localhost[:port]` -> 308 redirect to `localhost[:port]`
+    /// - `<slug>.localhost[:port]` -> app `<slug>`
+    pub fn resolve_host(&self, host_header: &str) -> Option<HostTarget> {
+        let trimmed = host_header.trim();
+        let (host_part, port_part) = match trimmed.split_once(':') {
+            Some((h, p)) => (h.to_ascii_lowercase(), Some(p)),
+            None => (trimmed.to_ascii_lowercase(), None),
+        };
 
         if let Some(ref domain) = self.base_domain {
-            let suffix = format!(".{}", domain.to_ascii_lowercase());
-            if let Some(prefix) = host.strip_suffix(&suffix) {
+            let base = domain.to_ascii_lowercase();
+            if host_part == base {
+                return Some(HostTarget::App("www".to_string()));
+            }
+            if host_part == format!("www.{base}") {
+                let location_host = match port_part {
+                    Some(p) if !((self.tls && p == "443") || (!self.tls && p == "80")) => {
+                        format!("{base}:{p}")
+                    }
+                    _ => base,
+                };
+                return Some(HostTarget::RedirectApex { location_host });
+            }
+            let suffix = format!(".{base}");
+            if let Some(prefix) = host_part.strip_suffix(&suffix) {
                 if !prefix.is_empty() && !prefix.contains('.') {
-                    return Some(prefix.to_string());
+                    return Some(HostTarget::App(prefix.to_string()));
                 }
             }
         }
 
-        if let Some(prefix) = host.strip_suffix(".localhost") {
+        if host_part == "localhost" {
+            return Some(HostTarget::App("www".to_string()));
+        }
+        if host_part == "www.localhost" {
+            let location_host = match port_part {
+                Some(p) => format!("localhost:{p}"),
+                None => "localhost".to_string(),
+            };
+            return Some(HostTarget::RedirectApex { location_host });
+        }
+        if let Some(prefix) = host_part.strip_suffix(".localhost") {
             if !prefix.is_empty() && !prefix.contains('.') {
-                return Some(prefix.to_string());
+                return Some(HostTarget::App(prefix.to_string()));
             }
         }
 
@@ -61,11 +97,28 @@ pub async fn handle_request(
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
 
-    let Some(slug) = state.resolve_slug(host) else {
-        return Ok(text_response(
-            StatusCode::NOT_FOUND,
-            "nisse: unknown host (expected <slug>.<domain> or <slug>.localhost)\n",
-        ));
+    let target = match state.resolve_host(host) {
+        Some(t) => t,
+        None => {
+            return Ok(text_response(
+                StatusCode::NOT_FOUND,
+                "nisse: unknown host (expected <domain>, <slug>.<domain>, or <slug>.localhost)\n",
+            ));
+        }
+    };
+
+    let slug = match target {
+        HostTarget::App(s) => s,
+        HostTarget::RedirectApex { location_host } => {
+            let scheme = if state.tls { "https" } else { "http" };
+            let path_and_query = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or("/");
+            let location = format!("{scheme}://{location_host}{path_and_query}");
+            return Ok(redirect_response(StatusCode::PERMANENT_REDIRECT, &location));
+        }
     };
 
     let Some(route) = state.routes.lookup(&slug) else {
@@ -151,6 +204,18 @@ async fn forward_to_uds(
     Ok(Response::from_parts(parts, body.boxed()))
 }
 
+pub fn redirect_response(status: StatusCode, location: &str) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .header(LOCATION, location)
+        .body(
+            Full::new(Bytes::new())
+                .map_err(|never| match never {})
+                .boxed(),
+        )
+        .unwrap()
+}
+
 fn text_response(status: StatusCode, body: &str) -> Response<ProxyBody> {
     Response::builder()
         .status(status)
@@ -168,21 +233,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn host_slug_resolution() {
+    fn host_target_resolution_domain_and_www() {
         let state = ProxyState {
             routes: RoutingTable::new(),
             metrics: MetricsRegistry::new(),
-            base_domain: Some("example.com".to_string()),
+            base_domain: Some("ivand.net".to_string()),
+            tls: true,
         };
 
-        assert_eq!(state.resolve_slug("notes.example.com"), Some("notes".into()));
         assert_eq!(
-            state.resolve_slug("notes.example.com:443"),
-            Some("notes".into())
+            state.resolve_host("ivand.net"),
+            Some(HostTarget::App("www".into()))
         );
-        assert_eq!(state.resolve_slug("notes.localhost:8080"), Some("notes".into()));
-        assert_eq!(state.resolve_slug("a.b.example.com"), None);
-        assert_eq!(state.resolve_slug("example.com"), None);
-        assert_eq!(state.resolve_slug("localhost:8080"), None);
+        assert_eq!(
+            state.resolve_host("ivand.net:443"),
+            Some(HostTarget::App("www".into()))
+        );
+        assert_eq!(
+            state.resolve_host("www.ivand.net"),
+            Some(HostTarget::RedirectApex {
+                location_host: "ivand.net".into()
+            })
+        );
+        assert_eq!(
+            state.resolve_host("www.ivand.net:443"),
+            Some(HostTarget::RedirectApex {
+                location_host: "ivand.net".into()
+            })
+        );
+        assert_eq!(
+            state.resolve_host("notes.ivand.net"),
+            Some(HostTarget::App("notes".into()))
+        );
+        assert_eq!(state.resolve_host("a.b.ivand.net"), None);
+        assert_eq!(state.resolve_host("other.com"), None);
+    }
+
+    #[test]
+    fn host_target_resolution_localhost() {
+        let state = ProxyState {
+            routes: RoutingTable::new(),
+            metrics: MetricsRegistry::new(),
+            base_domain: None,
+            tls: false,
+        };
+
+        assert_eq!(
+            state.resolve_host("localhost:8080"),
+            Some(HostTarget::App("www".into()))
+        );
+        assert_eq!(
+            state.resolve_host("www.localhost:8080"),
+            Some(HostTarget::RedirectApex {
+                location_host: "localhost:8080".into()
+            })
+        );
+        assert_eq!(
+            state.resolve_host("notes.localhost:8080"),
+            Some(HostTarget::App("notes".into()))
+        );
+        assert_eq!(state.resolve_host("a.b.localhost:8080"), None);
     }
 }

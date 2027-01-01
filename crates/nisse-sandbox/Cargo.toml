@@ -1,8 +1,12 @@
 [package]
 name = "nisse-sandbox"
+description = "Hardened gVisor (runsc) OCI sandbox manager and distroless rootfs setup for nisse"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords = ["gvisor", "sandbox", "oci", "self-hosted"]
+categories = ["os::linux-apis", "virtualization"]
 
 [dependencies]
 anyhow.workspace = true

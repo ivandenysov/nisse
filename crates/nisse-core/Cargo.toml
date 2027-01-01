@@ -1,8 +1,12 @@
 [package]
 name = "nisse-core"
+description = "Core state store, validation, and IPC types for the nisse self-hosted web app runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords = ["self-hosted", "gvisor", "sqlite", "runtime"]
+categories = ["web-programming", "config"]
 
 [dependencies]
 anyhow.workspace = true

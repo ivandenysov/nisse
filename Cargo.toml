@@ -6,12 +6,14 @@ members = [
     "crates/nisse-runtime",
     "crates/nisse",
     "examples/notes",
+    "examples/static-site",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/ivandenysov/nisse"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -26,8 +28,10 @@ http-body-util = "0.1"
 hyper = { version = "1.6", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "client-legacy"] }
 libc = "0.2"
+mime_guess = "2.0"
 rand = "0.9"
 rusqlite = { version = "0.34", features = ["bundled", "backup"] }
+rust-embed = "8.7"
 rustls-acme = { version = "0.14", features = ["tokio"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -35,11 +39,11 @@ sha2 = "0.10"
 tar = "0.4"
 tempfile = "3.19"
 tokio = { version = "1.44", features = ["full"] }
-tokio-stream = { version = "0.1", features = ["net"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zstd = "0.13"
 
-nisse-core = { path = "crates/nisse-core" }
-nisse-sandbox = { path = "crates/nisse-sandbox" }
-nisse-runtime = { path = "crates/nisse-runtime" }
+nisse-core = { version = "0.1.0", path = "crates/nisse-core" }
+nisse-sandbox = { version = "0.1.0", path = "crates/nisse-sandbox" }
+nisse-runtime = { version = "0.1.0", path = "crates/nisse-runtime" }
