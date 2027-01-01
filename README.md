@@ -29,6 +29,27 @@ Or build from source:
 cargo build --release -p nisse -p nisse-static-site-wrapper -p notes
 ```
 
+## DNS & Firewall Setup
+
+Before running `nisse serve --domain example.com`, point your domain at your VPS and allow inbound TCP ports **`80`** and **`443`** (plus `22` for SSH).
+
+### Required DNS records (IPv4)
+
+| Type | Name | Value | Purpose |
+| :--- | :--- | :--- | :--- |
+| `A` | `@` | `<VPS IPv4>` | Apex domain (`example.com`, served by app `www`) |
+| `A` | `www` | `<VPS IPv4>` | Redirects `www.example.com` → `https://example.com` |
+| `A` | `*` | `<VPS IPv4>` | Automatic routing & TLS for every `<slug>.example.com` app |
+
+- **IPv6 (`AAAA` records):** `nisse serve` binds `0.0.0.0` (IPv4-only) by default. Because Let's Encrypt attempts IPv6 first whenever an `AAAA` record exists, **only add matching `AAAA` records (`@`, `www`, `*` → `<VPS IPv6>`) if you start `nisse` with `--bind ::`** (dual-stack IPv4 + IPv6 on Linux).
+- **DNS proxies (e.g. Cloudflare):** Use **DNS-only** (proxy disabled) so Let's Encrypt TLS-ALPN-01 reaches `nisse` directly on port `443`.
+
+Verify propagation before starting `nisse`:
+
+```bash
+dig +short example.com www.example.com test.example.com
+```
+
 ## Quickstart (on a Linux VPS)
 
 > `nisse` runs as `root` (or via `sudo`) so it can bind ports `80`/`443` and enforce cgroups v2 limits + UID `1000` inside gVisor sandboxes.
