@@ -48,8 +48,8 @@ enum Commands {
         /// Primary domain for routing <domain> (app `www`) and <slug>.<domain>
         #[arg(long)]
         domain: String,
-        /// IP address to bind ports 80 and 443
-        #[arg(long, default_value = "0.0.0.0")]
+        /// IP address to bind ports 80 and 443 (`::` listens dual-stack on both IPv4 and IPv6)
+        #[arg(long, default_value = "::")]
         bind: IpAddr,
         /// Stay attached to the foreground (intended for systemd)
         #[arg(long)]
