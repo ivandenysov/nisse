@@ -43,6 +43,14 @@ impl DataPaths {
         self.root.join("nisse.sock")
     }
 
+    pub fn daemon_pid_path(&self) -> PathBuf {
+        self.root.join("nisse.pid")
+    }
+
+    pub fn daemon_log_path(&self) -> PathBuf {
+        self.root.join("nisse.log")
+    }
+
     pub fn bin_dir(&self) -> PathBuf {
         self.root.join("bin")
     }

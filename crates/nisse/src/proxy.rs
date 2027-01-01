@@ -210,34 +210,34 @@ mod tests {
         let state = ProxyState {
             routes: RoutingTable::new(),
             metrics: MetricsRegistry::new(),
-            base_domain: "ivand.net".to_string(),
+            base_domain: "example.com".to_string(),
         };
 
         assert_eq!(
-            state.resolve_host("ivand.net"),
+            state.resolve_host("example.com"),
             Some(HostTarget::App("www".into()))
         );
         assert_eq!(
-            state.resolve_host("ivand.net:443"),
+            state.resolve_host("example.com:443"),
             Some(HostTarget::App("www".into()))
         );
         assert_eq!(
-            state.resolve_host("www.ivand.net"),
+            state.resolve_host("www.example.com"),
             Some(HostTarget::RedirectApex {
-                location_host: "ivand.net".into()
+                location_host: "example.com".into()
             })
         );
         assert_eq!(
-            state.resolve_host("www.ivand.net:443"),
+            state.resolve_host("www.example.com:443"),
             Some(HostTarget::RedirectApex {
-                location_host: "ivand.net".into()
+                location_host: "example.com".into()
             })
         );
         assert_eq!(
-            state.resolve_host("notes.ivand.net"),
+            state.resolve_host("notes.example.com"),
             Some(HostTarget::App("notes".into()))
         );
-        assert_eq!(state.resolve_host("a.b.ivand.net"), None);
-        assert_eq!(state.resolve_host("other.com"), None);
+        assert_eq!(state.resolve_host("a.b.example.com"), None);
+        assert_eq!(state.resolve_host("other.org"), None);
     }
 }

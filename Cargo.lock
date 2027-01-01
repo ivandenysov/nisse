@@ -1037,6 +1037,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "nisse-core",
  "nisse-runtime",
  "nisse-sandbox",

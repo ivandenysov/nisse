@@ -164,7 +164,6 @@ impl ResolvesServerCert for DynamicCertResolver {
 pub async fn serve_https_acme(
     addr: SocketAddr,
     mut domains_rx: watch::Receiver<Vec<String>>,
-    acme_email: Option<String>,
     production: bool,
     paths: &DataPaths,
     state: ProxyState,
@@ -204,13 +203,8 @@ pub async fn serve_https_acme(
         let mut current_domains = domains_rx.borrow_and_update().clone();
         loop {
             info!(domains = ?current_domains, production, "starting ACME certificate manager");
-            let contact: Vec<String> = acme_email
-                .iter()
-                .map(|e| format!("mailto:{e}"))
-                .collect();
 
             let mut acme_state = AcmeConfig::new(current_domains.clone())
-                .contact(contact)
                 .cache(DirCache::new(certs_dir.clone()))
                 .directory_lets_encrypt(production)
                 .state();
@@ -294,34 +288,33 @@ mod tests {
 
     #[test]
     fn cert_domains_cover_apex_www_and_subdomains() {
-        assert_eq!(compute_cert_domains("ivand.net", &[]), vec!["ivand.net"]);
         assert_eq!(
-            compute_cert_domains("ivand.net", &["www".into()]),
-            vec!["ivand.net", "www.ivand.net"]
+            compute_cert_domains("example.com", &[]),
+            vec!["example.com"]
         );
         assert_eq!(
-            compute_cert_domains("ivand.net", &["notes".into(), "www".into()]),
-            vec!["ivand.net", "notes.ivand.net", "www.ivand.net"]
+            compute_cert_domains("example.com", &["www".into()]),
+            vec!["example.com", "www.example.com"]
+        );
+        assert_eq!(
+            compute_cert_domains("example.com", &["notes".into(), "www".into()]),
+            vec!["example.com", "notes.example.com", "www.example.com"]
         );
     }
 
     #[test]
     fn http_redirect_collapses_www_to_apex_in_one_hop() {
         assert_eq!(
-            build_https_redirect_location(
-                "www.ivand.net",
-                "/german-mortgage-calculator?x=1",
-                "ivand.net"
-            ),
-            "https://ivand.net/german-mortgage-calculator?x=1"
+            build_https_redirect_location("www.example.com", "/posts/hello?x=1", "example.com"),
+            "https://example.com/posts/hello?x=1"
         );
         assert_eq!(
-            build_https_redirect_location("ivand.net:80", "/", "ivand.net"),
-            "https://ivand.net/"
+            build_https_redirect_location("example.com:80", "/", "example.com"),
+            "https://example.com/"
         );
         assert_eq!(
-            build_https_redirect_location("notes.ivand.net", "/api/notes", "ivand.net"),
-            "https://notes.ivand.net/api/notes"
+            build_https_redirect_location("notes.example.com", "/api/notes", "example.com"),
+            "https://notes.example.com/api/notes"
         );
     }
 }

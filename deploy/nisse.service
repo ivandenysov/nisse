@@ -5,9 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Replace YOUR_DOMAIN and YOUR_EMAIL before enabling.
+# Replace YOUR_DOMAIN before enabling.
 # Ensure nisse binary path matches where `cargo install nisse` installed it.
-ExecStart=/root/.cargo/bin/nisse serve --domain YOUR_DOMAIN --acme-email YOUR_EMAIL
+ExecStart=/root/.cargo/bin/nisse serve --domain YOUR_DOMAIN --foreground
 Restart=on-failure
 RestartSec=3
 KillSignal=SIGTERM

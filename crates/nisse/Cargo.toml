@@ -23,6 +23,7 @@ futures-util.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+libc.workspace = true
 nisse-core.workspace = true
 nisse-runtime.workspace = true
 nisse-sandbox.workspace = true

@@ -1,15 +1,15 @@
 # nisse
 
-Fast, low-RAM, opinionated self-hosted runtime for deploying public single-binary + SQLite web apps inside hardened, air-gapped **gVisor** sandboxes.
+Fast, low-RAM, opinionated self-hosted runtime for deploying public single-binary + SQLite web apps inside hardened, air-gapped **gVisor** sandboxes on a Linux VPS.
 
 ## Features (Phase 1 MVP)
 
-- **Single Rust binary** (`nisse`) combining the reverse proxy, automatic Let's Encrypt TLS (`rustls-acme` with live SAN reload and `:80` → HTTPS `308` redirect), healthcheck supervisor, SQLite backup/rollback engine, and SSH CLI.
+- **Single Rust binary** (`nisse`) combining the HTTPS reverse proxy, automatic Let's Encrypt TLS (`rustls-acme` with live SAN reload and `:80` → HTTPS `308` redirect), healthcheck supervisor, SQLite backup/rollback engine, and SSH CLI.
 - **Simple domain routing (`app name === subdomain`)**: app `notes` serves `notes.<domain>`, and the special app slug **`www`** serves the apex `<domain>` while returning a `308 Permanent Redirect` from `www.<domain>` → `<domain>`.
 - **Hardened gVisor isolation** (`runsc --platform=systrap --network=none --host-uds=create --directfs=false --oci-seccomp=true`):
-  - Runs on any Linux host (Cloud VPS, Mac Mini Linux VM, Raspberry Pi, old laptop).
+  - Runs on any Linux VPS without `/dev/kvm` or Docker.
   - Air-gapped sandboxes (`--network=none`) receive incoming HTTP/WebSocket traffic exclusively over per-app Unix domain sockets (`/run/nisse/app.sock`).
-  - Minimal read-only distroless base rootfs, dropped capabilities, `noexec` `/data` and `/tmp`, and cgroups v2 memory/CPU/PID limits.
+  - Minimal read-only distroless base rootfs, dropped capabilities, `noexec` `/data` and `/tmp`, non-root UID `1000`, and cgroups v2 memory/CPU/PID limits.
 - **Safe stop-and-swap deploys & instant rollbacks**:
   - Snapshots `/data/app.db` online via `VACUUM INTO` (`.db.zst`) before every deploy.
   - Boots the new binary in an isolated test sandbox against a cloned copy of `app.db` and checks `GET /health` before touching the live app.
@@ -29,32 +29,30 @@ Or build from source:
 cargo build --release -p nisse -p nisse-static-site-wrapper -p notes
 ```
 
-## Quickstart
+## Quickstart (on a Linux VPS)
+
+> `nisse` runs as `root` (or via `sudo`) so it can bind ports `80`/`443` and enforce cgroups v2 limits + UID `1000` inside gVisor sandboxes.
 
 ```bash
 # 1. Install verified gVisor (runsc) and build the minimal distroless base rootfs
 sudo nisse setup
 sudo nisse doctor
 
-# 2. Start the HTTPS daemon (Let's Encrypt TLS on :443 + HTTP -> HTTPS 308 on :80)
-sudo nisse serve --domain ivand.net --acme-email you@example.com
-```
+# 2. Start the HTTPS daemon in the background (Let's Encrypt TLS on :443 + HTTP :80 -> HTTPS 308)
+sudo nisse serve --domain example.com
 
-In a second terminal:
-
-```bash
 # 3. Pack a static site directory into a single binary and deploy as `www` (apex domain)
 nisse-static-site-wrapper ./examples/static-site -o ./blog
 sudo nisse app create www
 sudo nisse deploy www ./blog
 
-# 4. Inspect status, logs, and test the live app
+# 4. Inspect status, logs, and verify the live app
 sudo nisse ps
-curl -i https://ivand.net/health
+curl -i https://example.com/health
 sudo nisse logs www -f
 ```
 
-For production Linux servers, see [deploy/nisse.service](deploy/nisse.service).
+For `systemd` auto-start across reboots, see [deploy/nisse.service](deploy/nisse.service) (uses `--foreground`).
 
 ## CLI Reference
 
@@ -62,7 +60,8 @@ For production Linux servers, see [deploy/nisse.service](deploy/nisse.service).
 | :--- | :--- |
 | `nisse setup` | Download verified `runsc` and build the RO distroless base rootfs |
 | `nisse doctor` | Verify kernel, cgroups v2, hardened `runsc`, and base rootfs |
-| `nisse serve --domain D [--acme-email E]` | Run HTTPS proxy on `:443` (Let's Encrypt), `:80` → HTTPS `308` redirect, supervisor, and local IPC socket |
+| `nisse serve --domain D [--foreground]` | Start HTTPS daemon (`:443` Let's Encrypt, `:80` → HTTPS `308`, supervisor, local IPC) |
+| `nisse shutdown` | Stop the background `nisse` daemon and all running app sandboxes |
 | `nisse app create <slug>` / `delete <slug>` | Register or delete an app |
 | `nisse config show <slug>` | View per-app resource limits (`memory_mb`, `cpu_millicores`) |
 | `nisse config set <slug> memory_mb=256 cpu_millicores=500` | Update per-app resource limits |
