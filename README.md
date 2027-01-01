@@ -34,21 +34,21 @@ cargo build --release -p nisse -p notes -p static-site
 nisse setup
 nisse doctor
 
-# 2. Start the daemon (HTTP on :8080 locally, or add --domain ivand.net --tls --acme-email you@example.com for HTTPS + :80 redirect)
-nisse serve --port 8080
+# 2. Start the HTTPS daemon (Let's Encrypt TLS on :443 + HTTP -> HTTPS 308 on :80)
+sudo nisse serve --domain ivand.net --acme-email you@example.com
 ```
 
 In a second terminal:
 
 ```bash
 # 3. Register an app (`www` claims the apex domain; any other slug gets <slug>.<domain>)
-nisse app create www
-nisse deploy www ./target/release/static-site
+sudo nisse app create www
+sudo nisse deploy www ./target/release/static-site
 
 # 4. Inspect status, logs, and test the live app
-nisse ps
-curl -i http://localhost:8080/health
-nisse logs www -f
+sudo nisse ps
+curl -i https://ivand.net/health
+sudo nisse logs www -f
 ```
 
 For production Linux servers, see [deploy/nisse.service](deploy/nisse.service).
@@ -59,7 +59,7 @@ For production Linux servers, see [deploy/nisse.service](deploy/nisse.service).
 | :--- | :--- |
 | `nisse setup` | Download verified `runsc` and build the RO distroless base rootfs |
 | `nisse doctor` | Verify kernel, cgroups v2, hardened `runsc`, and base rootfs |
-| `nisse serve [--port 8080] [--domain D --tls --http-port 80]` | Run reverse proxy, ACME TLS + `:80` redirect, healthcheck supervisor, and local IPC socket |
+| `nisse serve --domain D [--acme-email E]` | Run HTTPS proxy on `:443` (Let's Encrypt), `:80` → HTTPS `308` redirect, supervisor, and local IPC socket |
 | `nisse app create <slug>` / `delete <slug>` | Register or delete an app |
 | `nisse config show <slug>` | View per-app resource limits (`memory_mb`, `cpu_millicores`) |
 | `nisse config set <slug> memory_mb=256 cpu_millicores=500` | Update per-app resource limits |

@@ -45,13 +45,12 @@ pub fn compute_cert_domains(base_domain: &str, app_slugs: &[String]) -> Vec<Stri
     set.into_iter().collect()
 }
 
-/// Computes the target `https://...` redirect URL for an incoming plain HTTP request on port 80,
+/// Computes the target `https://...` redirect URL for an incoming HTTP request on port 80,
 /// collapsing `http://www.<base_domain>/...` directly to `https://<base_domain>/...`.
 pub fn build_https_redirect_location(
     host_header: &str,
     path_and_query: &str,
     base_domain: &str,
-    https_port: u16,
 ) -> String {
     let raw_host = host_header
         .split(':')
@@ -65,52 +64,20 @@ pub fn build_https_redirect_location(
     } else {
         raw_host
     };
-    let authority = if https_port == 443 {
-        canonical_host
-    } else {
-        format!("{canonical_host}:{https_port}")
-    };
     let pq = if path_and_query.starts_with('/') {
         path_and_query
     } else {
         "/"
     };
-    format!("https://{authority}{pq}")
+    format!("https://{canonical_host}{pq}")
 }
 
-pub async fn serve_http(addr: SocketAddr, state: ProxyState) -> Result<()> {
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("failed to bind HTTP listener on {addr}"))?;
-    info!(%addr, "listening for public HTTP traffic");
-
-    loop {
-        let (stream, peer) = listener.accept().await?;
-        let state = state.clone();
-        tokio::spawn(async move {
-            let io = TokioIo::new(stream);
-            let svc = service_fn(move |req| handle_request(req, state.clone()));
-            if let Err(err) = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, svc)
-                .with_upgrades()
-                .await
-            {
-                tracing::debug!(%peer, error = %err, "HTTP connection error");
-            }
-        });
-    }
-}
-
-/// Companion HTTP listener (typically port 80) returning `308 Permanent Redirect` to HTTPS.
-pub async fn serve_http_redirect(
-    addr: SocketAddr,
-    base_domain: String,
-    https_port: u16,
-) -> Result<()> {
+/// Companion HTTP listener on port 80 returning `308 Permanent Redirect` to HTTPS.
+pub async fn serve_http_redirect(addr: SocketAddr, base_domain: String) -> Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind HTTP redirect listener on {addr}"))?;
-    info!(%addr, %base_domain, https_port, "listening for HTTP -> HTTPS 308 redirects");
+    info!(%addr, %base_domain, "listening for HTTP -> HTTPS 308 redirects");
 
     loop {
         let (stream, peer) = listener.accept().await?;
@@ -130,7 +97,7 @@ pub async fn serve_http_redirect(
                         .path_and_query()
                         .map(|pq| pq.as_str())
                         .unwrap_or("/");
-                    let location = build_https_redirect_location(host, pq, &base_domain, https_port);
+                    let location = build_https_redirect_location(host, pq, &base_domain);
                     Ok::<Response<ProxyBody>, Infallible>(redirect_response(
                         StatusCode::PERMANENT_REDIRECT,
                         &location,
@@ -165,7 +132,6 @@ impl DynamicCertResolver {
 
     fn set_challenge(&self, next: Arc<ResolvesServerCertAcme>) {
         self.challenge.store(Arc::new(Some(next.clone())));
-        // On initial startup before any cert has been deployed, also wire serving
         if self.serving.load().is_none() {
             self.serving.store(Arc::new(Some(next)));
         }
@@ -205,7 +171,7 @@ pub async fn serve_https_acme(
 ) -> Result<()> {
     let initial_domains = domains_rx.borrow().clone();
     if initial_domains.is_empty() {
-        bail!("--tls requires --domain (at least one domain to issue certificates for)");
+        bail!("--domain is required to issue Let's Encrypt certificates");
     }
 
     let listener = TcpListener::bind(addr)
@@ -269,7 +235,6 @@ pub async fn serve_https_acme(
                 }
             });
 
-            // Wait until the domain list actually changes
             loop {
                 if domains_rx.changed().await.is_err() {
                     return;
@@ -329,10 +294,7 @@ mod tests {
 
     #[test]
     fn cert_domains_cover_apex_www_and_subdomains() {
-        assert_eq!(
-            compute_cert_domains("ivand.net", &[]),
-            vec!["ivand.net"]
-        );
+        assert_eq!(compute_cert_domains("ivand.net", &[]), vec!["ivand.net"]);
         assert_eq!(
             compute_cert_domains("ivand.net", &["www".into()]),
             vec!["ivand.net", "www.ivand.net"]
@@ -346,20 +308,20 @@ mod tests {
     #[test]
     fn http_redirect_collapses_www_to_apex_in_one_hop() {
         assert_eq!(
-            build_https_redirect_location("www.ivand.net", "/german-mortgage-calculator?x=1", "ivand.net", 443),
+            build_https_redirect_location(
+                "www.ivand.net",
+                "/german-mortgage-calculator?x=1",
+                "ivand.net"
+            ),
             "https://ivand.net/german-mortgage-calculator?x=1"
         );
         assert_eq!(
-            build_https_redirect_location("ivand.net:80", "/", "ivand.net", 443),
+            build_https_redirect_location("ivand.net:80", "/", "ivand.net"),
             "https://ivand.net/"
         );
         assert_eq!(
-            build_https_redirect_location("notes.ivand.net", "/api/notes", "ivand.net", 443),
+            build_https_redirect_location("notes.ivand.net", "/api/notes", "ivand.net"),
             "https://notes.ivand.net/api/notes"
-        );
-        assert_eq!(
-            build_https_redirect_location("notes.ivand.net", "/", "ivand.net", 8443),
-            "https://notes.ivand.net:8443/"
         );
     }
 }

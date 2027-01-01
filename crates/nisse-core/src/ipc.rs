@@ -64,9 +64,7 @@ pub struct AppSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemStatus {
     pub version: String,
-    pub domain: Option<String>,
-    pub port: u16,
-    pub tls: bool,
+    pub domain: String,
     pub running_apps: usize,
     pub total_apps: usize,
 }

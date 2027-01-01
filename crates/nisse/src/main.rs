@@ -43,23 +43,14 @@ enum Commands {
     },
     /// Verify kernel, cgroups v2, hardened gVisor runsc, and base rootfs
     Doctor,
-    /// Run the nisse daemon (reverse proxy, healthcheck supervisor, local CLI IPC)
+    /// Run the nisse HTTPS daemon (Let's Encrypt TLS on :443, HTTP -> HTTPS 308 on :80, supervisor, local CLI IPC)
     Serve {
-        /// IP address to bind
+        /// Primary domain for routing <domain> (app `www`) and <slug>.<domain>
+        #[arg(long)]
+        domain: String,
+        /// IP address to bind ports 80 and 443
         #[arg(long, default_value = "0.0.0.0")]
         bind: IpAddr,
-        /// TCP port to listen on (defaults to 8080 for HTTP, or 443 when --tls is set)
-        #[arg(long)]
-        port: Option<u16>,
-        /// Base domain for routing <slug>.<domain>
-        #[arg(long)]
-        domain: Option<String>,
-        /// Enable automatic Let's Encrypt TLS via TLS-ALPN-01 (requires --domain)
-        #[arg(long)]
-        tls: bool,
-        /// Companion HTTP -> HTTPS 308 redirect port when --tls is enabled (0 disables redirect)
-        #[arg(long, default_value_t = 80)]
-        http_port: u16,
         /// Contact email for Let's Encrypt ACME registration
         #[arg(long)]
         acme_email: Option<String>,
@@ -208,11 +199,8 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Serve {
-            bind,
-            port,
             domain,
-            tls,
-            http_port,
+            bind,
             acme_email,
             acme_staging,
         } => {
@@ -235,30 +223,19 @@ async fn main() -> Result<()> {
             // Start health monitor & metrics collector
             spawn_supervisor(runtime.clone(), db.clone(), paths.clone(), backend, metrics.clone());
 
-            let listen_port = port.unwrap_or(if tls { 443 } else { 8080 });
             let meta = Arc::new(DaemonMeta {
                 domain: domain.clone(),
-                port: listen_port,
-                tls,
             });
 
-            // Create live ACME SAN domain watch channel when --tls is enabled
-            let (cert_domains_tx, cert_domains_rx) = if tls {
-                let base = domain
-                    .as_deref()
-                    .context("--tls requires --domain <domain>")?;
-                let slugs: Vec<String> = db
-                    .list_apps()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|a| a.slug)
-                    .collect();
-                let initial = tls::compute_cert_domains(base, &slugs);
-                let (tx, rx) = tokio::sync::watch::channel(initial);
-                (Some(tx), Some(rx))
-            } else {
-                (None, None)
-            };
+            // Live ACME SAN domain watch channel
+            let slugs: Vec<String> = db
+                .list_apps()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| a.slug)
+                .collect();
+            let initial_domains = tls::compute_cert_domains(&domain, &slugs);
+            let (cert_domains_tx, cert_domains_rx) = tokio::sync::watch::channel(initial_domains);
 
             // Spawn local CLI IPC socket server
             let ipc_paths = paths.clone();
@@ -277,34 +254,29 @@ async fn main() -> Result<()> {
                 routes,
                 metrics,
                 base_domain: domain.clone(),
-                tls,
             };
-            let addr = SocketAddr::new(bind, listen_port);
 
             let shutdown_rt = runtime.clone();
             let sock_to_clean = paths.ipc_socket_path();
 
-            let serve_fut = async move {
-                if tls {
-                    let base = domain.context("--tls requires --domain <domain>")?;
-                    let rx = cert_domains_rx.expect("watch channel initialized for --tls");
-                    if http_port != 0 {
-                        let redir_addr = SocketAddr::new(bind, http_port);
-                        let redir_base = base.clone();
-                        tokio::spawn(async move {
-                            if let Err(err) =
-                                tls::serve_http_redirect(redir_addr, redir_base, listen_port).await
-                            {
-                                tracing::error!(error = %err, "HTTP redirect server failed");
-                            }
-                        });
-                    }
-                    tls::serve_https_acme(addr, rx, acme_email, !acme_staging, &paths, proxy_state)
-                        .await
-                } else {
-                    tls::serve_http(addr, proxy_state).await
+            // Always redirect HTTP :80 -> HTTPS :443
+            let redir_addr = SocketAddr::new(bind, 80);
+            let redir_domain = domain.clone();
+            tokio::spawn(async move {
+                if let Err(err) = tls::serve_http_redirect(redir_addr, redir_domain).await {
+                    tracing::error!(error = %err, "HTTP redirect server on :80 failed");
                 }
-            };
+            });
+
+            let https_addr = SocketAddr::new(bind, 443);
+            let serve_fut = tls::serve_https_acme(
+                https_addr,
+                cert_domains_rx,
+                acme_email,
+                !acme_staging,
+                &paths,
+                proxy_state,
+            );
 
             tokio::select! {
                 res = serve_fut => {
@@ -445,8 +417,8 @@ fn print_response(resp: IpcResponse) -> Result<()> {
         IpcResponse::Error { message } => bail!("{message}"),
         IpcResponse::SystemStatus(s) => {
             println!(
-                "nisse {} — {}/{} apps running (port {}, tls={})",
-                s.version, s.running_apps, s.total_apps, s.port, s.tls
+                "nisse {} — {}/{} apps running (https://{})",
+                s.version, s.running_apps, s.total_apps, s.domain
             );
             Ok(())
         }

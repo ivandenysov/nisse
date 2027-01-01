@@ -15,32 +15,15 @@ use tracing::{error, info};
 use crate::tls::compute_cert_domains;
 
 pub struct DaemonMeta {
-    pub domain: Option<String>,
-    pub port: u16,
-    pub tls: bool,
+    pub domain: String,
 }
 
 impl DaemonMeta {
     pub fn app_url(&self, slug: &str) -> String {
-        let scheme = if self.tls { "https" } else { "http" };
-        let default_port = (self.tls && self.port == 443) || (!self.tls && self.port == 80);
-        match (&self.domain, slug) {
-            (Some(d), "www") => {
-                if default_port {
-                    format!("{scheme}://{d}")
-                } else {
-                    format!("{scheme}://{d}:{}", self.port)
-                }
-            }
-            (Some(d), s) => {
-                if default_port {
-                    format!("{scheme}://{s}.{d}")
-                } else {
-                    format!("{scheme}://{s}.{d}:{}", self.port)
-                }
-            }
-            (None, "www") => format!("{scheme}://localhost:{}", self.port),
-            (None, s) => format!("{scheme}://{s}.localhost:{}", self.port),
+        if slug == "www" {
+            format!("https://{}", self.domain)
+        } else {
+            format!("https://{slug}.{}", self.domain)
         }
     }
 }
@@ -51,7 +34,7 @@ pub async fn serve_ipc(
     runtime: Arc<RuntimeManager>,
     metrics: MetricsRegistry,
     meta: Arc<DaemonMeta>,
-    cert_domains_tx: Option<watch::Sender<Vec<String>>>,
+    cert_domains_tx: watch::Sender<Vec<String>>,
 ) -> Result<()> {
     let sock_path = paths.ipc_socket_path();
     if sock_path.exists() {
@@ -81,7 +64,7 @@ async fn handle_client(
     runtime: Arc<RuntimeManager>,
     metrics: MetricsRegistry,
     meta: Arc<DaemonMeta>,
-    cert_domains_tx: Option<watch::Sender<Vec<String>>>,
+    cert_domains_tx: watch::Sender<Vec<String>>,
 ) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -92,7 +75,7 @@ async fn handle_client(
     }
 
     let response = match serde_json::from_str::<IpcRequest>(&line) {
-        Ok(req) => dispatch(req, &runtime, &metrics, &meta, cert_domains_tx.as_ref()).await,
+        Ok(req) => dispatch(req, &runtime, &metrics, &meta, &cert_domains_tx).await,
         Err(err) => IpcResponse::Error {
             message: format!("invalid IPC request: {err}"),
         },
@@ -108,14 +91,11 @@ async fn handle_client(
 fn refresh_cert_domains(
     runtime: &RuntimeManager,
     meta: &DaemonMeta,
-    tx: Option<&watch::Sender<Vec<String>>>,
+    tx: &watch::Sender<Vec<String>>,
 ) {
-    let (Some(tx), Some(base)) = (tx, meta.domain.as_deref()) else {
-        return;
-    };
     if let Ok(apps) = runtime.db().list_apps() {
         let slugs: Vec<String> = apps.into_iter().map(|a| a.slug).collect();
-        let domains = compute_cert_domains(base, &slugs);
+        let domains = compute_cert_domains(&meta.domain, &slugs);
         let _ = tx.send(domains);
     }
 }
@@ -125,15 +105,13 @@ async fn dispatch(
     runtime: &RuntimeManager,
     metrics_reg: &MetricsRegistry,
     meta: &DaemonMeta,
-    cert_domains_tx: Option<&watch::Sender<Vec<String>>>,
+    cert_domains_tx: &watch::Sender<Vec<String>>,
 ) -> IpcResponse {
     match req {
         IpcRequest::Status => match runtime.db().list_apps() {
             Ok(apps) => IpcResponse::SystemStatus(SystemStatus {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 domain: meta.domain.clone(),
-                port: meta.port,
-                tls: meta.tls,
                 running_apps: runtime.routes().active_count(),
                 total_apps: apps.len(),
             }),
