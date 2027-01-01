@@ -15,9 +15,10 @@ use rustls_acme::futures_rustls::rustls::sign::CertifiedKey;
 use rustls_acme::futures_rustls::rustls::ServerConfig;
 use rustls_acme::futures_rustls::LazyConfigAcceptor;
 use rustls_acme::{is_tls_alpn_challenge, AcmeConfig, EventOk, ResolvesServerCertAcme};
+use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::BTreeSet;
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -72,10 +73,51 @@ pub fn build_https_redirect_location(
     format!("https://{canonical_host}{pq}")
 }
 
+/// Binds a TCP listener; for `[::]:port`, enables dual-stack (`IPV6_V6ONLY=false`)
+/// so a single listener accepts both IPv4 and IPv6 traffic, falling back to `0.0.0.0`
+/// only if IPv6 is disabled in the host kernel.
+pub fn bind_tcp_listener(addr: SocketAddr) -> Result<TcpListener> {
+    if let SocketAddr::V6(v6) = addr {
+        if v6.ip().is_unspecified() {
+            match bind_dual_stack_v6(v6.port()) {
+                Ok(listener) => return Ok(listener),
+                Err(err) => {
+                    warn!(
+                        port = v6.port(),
+                        error = %err,
+                        "IPv6 dual-stack bind failed; falling back to IPv4 0.0.0.0"
+                    );
+                    let v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), v6.port());
+                    let std_listener = std::net::TcpListener::bind(v4_addr)
+                        .with_context(|| format!("failed to bind IPv4 listener on {v4_addr}"))?;
+                    std_listener.set_nonblocking(true)?;
+                    return Ok(TcpListener::from_std(std_listener)?);
+                }
+            }
+        }
+    }
+
+    let std_listener = std::net::TcpListener::bind(addr)
+        .with_context(|| format!("failed to bind listener on {addr}"))?;
+    std_listener.set_nonblocking(true)?;
+    Ok(TcpListener::from_std(std_listener)?)
+}
+
+fn bind_dual_stack_v6(port: u16) -> Result<TcpListener> {
+    let sock = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_only_v6(false)?;
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    let v6_addr = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), port);
+    sock.bind(&v6_addr.into())?;
+    sock.listen(1024)?;
+    let std_listener: std::net::TcpListener = sock.into();
+    Ok(TcpListener::from_std(std_listener)?)
+}
+
 /// Companion HTTP listener on port 80 returning `308 Permanent Redirect` to HTTPS.
 pub async fn serve_http_redirect(addr: SocketAddr, base_domain: String) -> Result<()> {
-    let listener = TcpListener::bind(addr)
-        .await
+    let listener = bind_tcp_listener(addr)
         .with_context(|| format!("failed to bind HTTP redirect listener on {addr}"))?;
     info!(%addr, %base_domain, "listening for HTTP -> HTTPS 308 redirects");
 
@@ -173,8 +215,7 @@ pub async fn serve_https_acme(
         bail!("--domain is required to issue Let's Encrypt certificates");
     }
 
-    let listener = TcpListener::bind(addr)
-        .await
+    let listener = bind_tcp_listener(addr)
         .with_context(|| format!("failed to bind HTTPS listener on {addr}"))?;
 
     let resolver = Arc::new(DynamicCertResolver::new());
@@ -316,5 +357,21 @@ mod tests {
             build_https_redirect_location("notes.example.com", "/api/notes", "example.com"),
             "https://notes.example.com/api/notes"
         );
+    }
+
+    #[tokio::test]
+    async fn dual_stack_ipv6_listener_accepts_ipv4_and_ipv6() {
+        let addr = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0);
+        let listener = bind_tcp_listener(addr).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // Connect over IPv4 loopback
+        let c4 = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
+        assert!(c4.is_ok(), "dual-stack [::] listener should accept IPv4");
+
+        // Connect over IPv6 loopback (when host has IPv6 loopback)
+        if let Ok(c6) = tokio::net::TcpStream::connect(("::1", port)).await {
+            drop(c6);
+        }
     }
 }

@@ -29,6 +29,25 @@ Or build from source:
 cargo build --release -p nisse -p nisse-static-site-wrapper -p notes
 ```
 
+## DNS Setup
+
+Before running `nisse serve --domain example.com`, point your domain at your VPS:
+
+| Type | Name | Value | Purpose |
+| :--- | :--- | :--- | :--- |
+| `A` | `@` | `<VPS IPv4>` | Apex domain IPv4 (`example.com`, served by app `www`) |
+| `A` | `*` | `<VPS IPv4>` | Subdomains IPv4 (`www` redirect + every `<slug>.example.com` app) |
+| `AAAA` | `@` | `<VPS IPv6>` | Apex domain IPv6 (`example.com`, served by app `www`) |
+| `AAAA` | `*` | `<VPS IPv6>` | Subdomains IPv6 (`www` redirect + every `<slug>.example.com` app) |
+
+- **DNS proxies (e.g. Cloudflare):** Use **DNS-only** (proxy disabled) so Let's Encrypt TLS-ALPN-01 reaches `nisse` directly on port `443`.
+
+Verify propagation before starting `nisse`:
+
+```bash
+dig +short example.com www.example.com test.example.com
+```
+
 ## Quickstart (on a Linux VPS)
 
 > `nisse` runs as `root` (or via `sudo`) so it can bind ports `80`/`443` and enforce cgroups v2 limits + UID `1000` inside gVisor sandboxes.
