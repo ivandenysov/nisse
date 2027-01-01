@@ -1,0 +1,74 @@
+# Developing `nisse`-Compatible Apps
+
+A `nisse` app is a single Linux executable compiled for the target host architecture (`aarch64` or `x86_64`) with any frontend assets embedded inside the binary and persistent state stored in SQLite.
+
+## Runtime Contract
+
+Hardcode these fixed paths and behaviors in your app binary:
+
+| Requirement | Fixed Value |
+| :--- | :--- |
+| **Executable location** | `/app/server` (mounted read-only) |
+| **HTTP listen socket** | Unix domain socket `/run/nisse/app.sock` |
+| **Healthcheck endpoint** | `GET /health` returning HTTP `2xx` |
+| **SQLite database** | `/data/app.db` |
+| **Temporary files** | `/tmp` (32 MiB in-memory `tmpfs`) |
+| **Graceful shutdown** | Handle `SIGTERM`, drain requests, checkpoint/close SQLite, exit `0` |
+
+### 1. Listening on `/run/nisse/app.sock`
+
+Remove any stale socket file on startup, bind `/run/nisse/app.sock`, and set mode `0660` (so the host reverse proxy can connect cleanly):
+
+```rust
+let sock = std::path::Path::new("/run/nisse/app.sock");
+let _ = std::fs::remove_file(sock);
+let listener = tokio::net::UnixListener::bind(sock)?;
+std::fs::set_permissions(sock, std::os::unix::fs::PermissionsExt::from_mode(0o660))?;
+```
+
+In Go:
+
+```go
+os.Remove("/run/nisse/app.sock")
+ln, err := net.Listen("unix", "/run/nisse/app.sock")
+os.Chmod("/run/nisse/app.sock", 0660)
+```
+
+### 2. SQLite Conventions
+
+Open `/data/app.db` with WAL mode and a busy timeout, and run idempotent `CREATE TABLE IF NOT EXISTS` / schema migrations on startup:
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
+```
+
+- **Pre-deploy check**: Before stopping the live version during `nisse deploy`, `nisse` clones `/data/app.db` into an isolated test sandbox, starts the new binary, and probes `GET /health`. Verify your DB connection inside `GET /health` (e.g. `SELECT 1`) so broken migrations abort the deploy before touching production.
+- **Clean shutdown**: On `SIGTERM`, finish in-flight requests and run `PRAGMA wal_checkpoint(TRUNCATE);` before exiting. `nisse` waits up to 5 seconds during deploy cutover.
+
+### 3. Embedding Frontend Assets
+
+Keep the deployment a single binary by embedding HTML/CSS/JS directly:
+
+- **Rust**: `include_str!("index.html")` / `include_bytes!(...)` (or `rust-embed` for a built Vite/React `dist/` directory).
+- **Go**: `//go:embed dist/*` with `embed.FS`.
+
+### 4. Sandbox Environment
+
+Every app runs inside a hardened gVisor (`runsc --platform=systrap`) sandbox:
+
+- **Filesystem**: `/` and `/app/server` are read-only. Only `/data` and `/tmp` (32 MiB) are writable, and both are mounted `noexec,nosuid,nodev`.
+- **Libraries**: The base rootfs includes the host's core `libc`/dynamic loader and CA certificates. Static binaries (Go `CGO_ENABLED=0`, Rust `musl`) and standard dynamically linked binaries built for the host Linux distro both work; bundle SQLite statically (e.g., `rusqlite` with `features = ["bundled"]` or pure-Go `modernc.org/sqlite`).
+- **Networking**: Sandboxes run with `--network=none` and serve incoming HTTP requests exclusively over `/run/nisse/app.sock`.
+- **Logging**: Write logs to `stdout` / `stderr`; `nisse` timestamps, rotates, and persists them to `nisse logs <slug> [-f]`.
+
+## Reference Example
+
+See [`examples/notes`](../examples/notes) for a complete, minimal Rust app implementing this contract:
+
+```bash
+cargo build --release -p notes
+nisse app create notes
+nisse deploy notes target/release/notes
+```
