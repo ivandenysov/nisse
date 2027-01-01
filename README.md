@@ -35,9 +35,10 @@ Before running `nisse serve --domain example.com`, point your domain at your VPS
 
 | Type | Name | Value | Purpose |
 | :--- | :--- | :--- | :--- |
-| `A` | `@` | `<VPS IPv4>` | Apex domain (`example.com`, served by app `www`) |
-| `A` | `*` | `<VPS IPv4>` | All subdomains (`www` redirect + every `<slug>.example.com` app) |
-| `AAAA` *(optional)* | `@`, `*` | `<VPS IPv6>` | IPv6 support (`nisse` listens dual-stack on `::` by default) |
+| `A` | `@` | `<VPS IPv4>` | Apex domain IPv4 (`example.com`, served by app `www`) |
+| `A` | `*` | `<VPS IPv4>` | Subdomains IPv4 (`www` redirect + every `<slug>.example.com` app) |
+| `AAAA` | `@` | `<VPS IPv6>` | Apex domain IPv6 (`example.com`, served by app `www`) |
+| `AAAA` | `*` | `<VPS IPv6>` | Subdomains IPv6 (`www` redirect + every `<slug>.example.com` app) |
 
 - **DNS proxies (e.g. Cloudflare):** Use **DNS-only** (proxy disabled) so Let's Encrypt TLS-ALPN-01 reaches `nisse` directly on port `443`.
 
