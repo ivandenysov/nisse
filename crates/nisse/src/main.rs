@@ -43,27 +43,23 @@ enum Commands {
     },
     /// Verify kernel, cgroups v2, hardened gVisor runsc, and base rootfs
     Doctor,
-    /// Run the nisse daemon (reverse proxy, healthcheck supervisor, local CLI IPC)
+    /// Start the nisse HTTPS daemon in the background (Let's Encrypt TLS on :443, HTTP -> HTTPS 308 on :80)
     Serve {
-        /// IP address to bind
+        /// Primary domain for routing <domain> (app `www`) and <slug>.<domain>
+        #[arg(long)]
+        domain: String,
+        /// IP address to bind ports 80 and 443
         #[arg(long, default_value = "0.0.0.0")]
         bind: IpAddr,
-        /// TCP port to listen on (defaults to 8080 for HTTP, or 443 when --tls is set)
+        /// Stay attached to the foreground (intended for systemd)
         #[arg(long)]
-        port: Option<u16>,
-        /// Base domain for routing <slug>.<domain>
-        #[arg(long)]
-        domain: Option<String>,
-        /// Enable automatic Let's Encrypt TLS via TLS-ALPN-01 (requires --domain)
-        #[arg(long)]
-        tls: bool,
-        /// Contact email for Let's Encrypt ACME registration
-        #[arg(long)]
-        acme_email: Option<String>,
+        foreground: bool,
         /// Use Let's Encrypt staging directory instead of production
         #[arg(long)]
         acme_staging: bool,
     },
+    /// Stop the background nisse daemon and all running app sandboxes
+    Shutdown,
     /// Create or delete an app
     App {
         #[command(subcommand)]
@@ -205,14 +201,20 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Serve {
-            bind,
-            port,
             domain,
-            tls,
-            acme_email,
+            bind,
+            foreground,
             acme_staging,
         } => {
             paths.ensure_base_dirs()?;
+            if !foreground {
+                return spawn_daemon(&paths, &domain, bind, acme_staging).await;
+            }
+
+            // Record daemon PID for `nisse shutdown`
+            let pid_path = paths.daemon_pid_path();
+            std::fs::write(&pid_path, format!("{}\n", std::process::id()))?;
+
             let db = Database::open(&paths.db_path())?;
             let backend = Arc::new(GvisorBackend::new(paths.clone())?);
             let routes = RoutingTable::new();
@@ -231,12 +233,19 @@ async fn main() -> Result<()> {
             // Start health monitor & metrics collector
             spawn_supervisor(runtime.clone(), db.clone(), paths.clone(), backend, metrics.clone());
 
-            let listen_port = port.unwrap_or(if tls { 443 } else { 8080 });
             let meta = Arc::new(DaemonMeta {
                 domain: domain.clone(),
-                port: listen_port,
-                tls,
             });
+
+            // Live ACME SAN domain watch channel
+            let slugs: Vec<String> = db
+                .list_apps()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| a.slug)
+                .collect();
+            let initial_domains = tls::compute_cert_domains(&domain, &slugs);
+            let (cert_domains_tx, cert_domains_rx) = tokio::sync::watch::channel(initial_domains);
 
             // Spawn local CLI IPC socket server
             let ipc_paths = paths.clone();
@@ -244,7 +253,9 @@ async fn main() -> Result<()> {
             let ipc_metrics = metrics.clone();
             let ipc_meta = meta.clone();
             tokio::spawn(async move {
-                if let Err(err) = serve_ipc(ipc_paths, ipc_runtime, ipc_metrics, ipc_meta).await {
+                if let Err(err) =
+                    serve_ipc(ipc_paths, ipc_runtime, ipc_metrics, ipc_meta, cert_domains_tx).await
+                {
                     tracing::error!(error = %err, "IPC server terminated");
                 }
             });
@@ -254,46 +265,44 @@ async fn main() -> Result<()> {
                 metrics,
                 base_domain: domain.clone(),
             };
-            let addr = SocketAddr::new(bind, listen_port);
 
             let shutdown_rt = runtime.clone();
             let sock_to_clean = paths.ipc_socket_path();
 
-            let serve_fut = async move {
-                if tls {
-                    let base = domain.context("--tls requires --domain <domain>")?;
-                    let mut cert_domains = vec![base.clone()];
-                    if let Ok(apps) = db.list_apps() {
-                        for a in apps {
-                            cert_domains.push(format!("{}.{base}", a.slug));
-                        }
-                    }
-                    tls::serve_https_acme(
-                        addr,
-                        cert_domains,
-                        acme_email,
-                        !acme_staging,
-                        &paths,
-                        proxy_state,
-                    )
-                    .await
-                } else {
-                    tls::serve_http(addr, proxy_state).await
+            // Always redirect HTTP :80 -> HTTPS :443
+            let redir_addr = SocketAddr::new(bind, 80);
+            let redir_domain = domain.clone();
+            tokio::spawn(async move {
+                if let Err(err) = tls::serve_http_redirect(redir_addr, redir_domain).await {
+                    tracing::error!(error = %err, "HTTP redirect server on :80 failed");
                 }
-            };
+            });
+
+            let https_addr = SocketAddr::new(bind, 443);
+            let serve_fut = tls::serve_https_acme(
+                https_addr,
+                cert_domains_rx,
+                !acme_staging,
+                &paths,
+                proxy_state,
+            );
 
             tokio::select! {
                 res = serve_fut => {
+                    let _ = std::fs::remove_file(&sock_to_clean);
+                    let _ = std::fs::remove_file(&pid_path);
                     res?;
                 }
                 _ = shutdown_signal() => {
                     info!("received shutdown signal; stopping app sandboxes");
                     shutdown_rt.shutdown_all().await;
                     let _ = std::fs::remove_file(&sock_to_clean);
+                    let _ = std::fs::remove_file(&pid_path);
                 }
             }
             Ok(())
         }
+        Commands::Shutdown => shutdown_daemon(&paths).await,
         Commands::App { action } => match action {
             AppAction::Create { slug } => {
                 let resp = send_ipc(&paths, &IpcRequest::CreateApp { slug }).await?;
@@ -421,8 +430,8 @@ fn print_response(resp: IpcResponse) -> Result<()> {
         IpcResponse::Error { message } => bail!("{message}"),
         IpcResponse::SystemStatus(s) => {
             println!(
-                "nisse {} — {}/{} apps running (port {}, tls={})",
-                s.version, s.running_apps, s.total_apps, s.port, s.tls
+                "nisse {} — {}/{} apps running (https://{})",
+                s.version, s.running_apps, s.total_apps, s.domain
             );
             Ok(())
         }
@@ -539,6 +548,111 @@ fn fmt_ts(ts: i64) -> String {
 
 fn yn(v: bool) -> &'static str {
     if v { "ok" } else { "missing" }
+}
+
+async fn spawn_daemon(
+    paths: &DataPaths,
+    domain: &str,
+    bind: IpAddr,
+    acme_staging: bool,
+) -> Result<()> {
+    // Reject if a live daemon is already listening on nisse.sock
+    if send_ipc(paths, &IpcRequest::Status).await.is_ok() {
+        bail!("nisse daemon is already running (use `nisse shutdown` to stop it)");
+    }
+
+    let exe = std::env::current_exe().context("failed to resolve current nisse binary path")?;
+    let log_path = paths.daemon_log_path();
+    let log_out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("failed to open daemon log '{}'", log_path.display()))?;
+    let log_err = log_out.try_clone()?;
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--data-dir")
+        .arg(paths.root())
+        .arg("serve")
+        .arg("--domain")
+        .arg(domain)
+        .arg("--bind")
+        .arg(bind.to_string())
+        .arg("--foreground");
+    if acme_staging {
+        cmd.arg("--acme-staging");
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_out))
+        .stderr(std::process::Stdio::from(log_err));
+
+    // Detach into a new session so closing the SSH shell does not kill the daemon
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn().context("failed to spawn nisse daemon")?;
+    let pid = child.id();
+
+    for _ in 0..50 {
+        if let Some(status) = child.try_wait()? {
+            let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let last_lines: Vec<&str> = tail.lines().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect();
+            bail!(
+                "nisse daemon exited immediately ({status}):\n{}",
+                last_lines.join("\n")
+            );
+        }
+        if send_ipc(paths, &IpcRequest::Status).await.is_ok() {
+            println!("nisse daemon started (pid {pid}, https://{domain})");
+            println!("  logs: {}", log_path.display());
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    bail!(
+        "timed out waiting for nisse daemon to start; check {}",
+        log_path.display()
+    )
+}
+
+async fn shutdown_daemon(paths: &DataPaths) -> Result<()> {
+    let pid_path = paths.daemon_pid_path();
+    let pid_str = std::fs::read_to_string(&pid_path).with_context(|| {
+        format!(
+            "no running daemon PID file at '{}' (is `nisse serve` running?)",
+            pid_path.display()
+        )
+    })?;
+    let pid: i32 = pid_str.trim().parse().context("invalid PID in nisse.pid")?;
+
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            let _ = std::fs::remove_file(&pid_path);
+            let _ = std::fs::remove_file(paths.ipc_socket_path());
+            println!("nisse daemon was not running (cleaned stale PID file)");
+            return Ok(());
+        }
+        return Err(err).context("failed to send SIGTERM to nisse daemon");
+    }
+
+    for _ in 0..100 {
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        if !alive {
+            println!("nisse daemon stopped (pid {pid})");
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    bail!("nisse daemon (pid {pid}) did not exit within 10s")
 }
 
 async fn shutdown_signal() {

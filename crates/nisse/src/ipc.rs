@@ -9,26 +9,21 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::watch;
 use tracing::{error, info};
 
+use crate::tls::compute_cert_domains;
+
 pub struct DaemonMeta {
-    pub domain: Option<String>,
-    pub port: u16,
-    pub tls: bool,
+    pub domain: String,
 }
 
 impl DaemonMeta {
     pub fn app_url(&self, slug: &str) -> String {
-        let scheme = if self.tls { "https" } else { "http" };
-        match &self.domain {
-            Some(d) => {
-                if (self.tls && self.port == 443) || (!self.tls && self.port == 80) {
-                    format!("{scheme}://{slug}.{d}")
-                } else {
-                    format!("{scheme}://{slug}.{d}:{}", self.port)
-                }
-            }
-            None => format!("{scheme}://{slug}.localhost:{}", self.port),
+        if slug == "www" {
+            format!("https://{}", self.domain)
+        } else {
+            format!("https://{slug}.{}", self.domain)
         }
     }
 }
@@ -39,6 +34,7 @@ pub async fn serve_ipc(
     runtime: Arc<RuntimeManager>,
     metrics: MetricsRegistry,
     meta: Arc<DaemonMeta>,
+    cert_domains_tx: watch::Sender<Vec<String>>,
 ) -> Result<()> {
     let sock_path = paths.ipc_socket_path();
     if sock_path.exists() {
@@ -54,8 +50,9 @@ pub async fn serve_ipc(
         let runtime = runtime.clone();
         let metrics = metrics.clone();
         let meta = meta.clone();
+        let cert_domains_tx = cert_domains_tx.clone();
         tokio::spawn(async move {
-            if let Err(err) = handle_client(stream, runtime, metrics, meta).await {
+            if let Err(err) = handle_client(stream, runtime, metrics, meta, cert_domains_tx).await {
                 error!(error = %err, "IPC client error");
             }
         });
@@ -67,6 +64,7 @@ async fn handle_client(
     runtime: Arc<RuntimeManager>,
     metrics: MetricsRegistry,
     meta: Arc<DaemonMeta>,
+    cert_domains_tx: watch::Sender<Vec<String>>,
 ) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -77,7 +75,7 @@ async fn handle_client(
     }
 
     let response = match serde_json::from_str::<IpcRequest>(&line) {
-        Ok(req) => dispatch(req, &runtime, &metrics, &meta).await,
+        Ok(req) => dispatch(req, &runtime, &metrics, &meta, &cert_domains_tx).await,
         Err(err) => IpcResponse::Error {
             message: format!("invalid IPC request: {err}"),
         },
@@ -90,19 +88,30 @@ async fn handle_client(
     Ok(())
 }
 
+fn refresh_cert_domains(
+    runtime: &RuntimeManager,
+    meta: &DaemonMeta,
+    tx: &watch::Sender<Vec<String>>,
+) {
+    if let Ok(apps) = runtime.db().list_apps() {
+        let slugs: Vec<String> = apps.into_iter().map(|a| a.slug).collect();
+        let domains = compute_cert_domains(&meta.domain, &slugs);
+        let _ = tx.send(domains);
+    }
+}
+
 async fn dispatch(
     req: IpcRequest,
     runtime: &RuntimeManager,
     metrics_reg: &MetricsRegistry,
     meta: &DaemonMeta,
+    cert_domains_tx: &watch::Sender<Vec<String>>,
 ) -> IpcResponse {
     match req {
         IpcRequest::Status => match runtime.db().list_apps() {
             Ok(apps) => IpcResponse::SystemStatus(SystemStatus {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 domain: meta.domain.clone(),
-                port: meta.port,
-                tls: meta.tls,
                 running_apps: runtime.routes().active_count(),
                 total_apps: apps.len(),
             }),
@@ -142,13 +151,19 @@ async fn dispatch(
             Err(e) => err_resp(e),
         },
         IpcRequest::CreateApp { slug } => match runtime.create_app(&slug).await {
-            Ok(app) => IpcResponse::App(app),
+            Ok(app) => {
+                refresh_cert_domains(runtime, meta, cert_domains_tx);
+                IpcResponse::App(app)
+            }
             Err(e) => err_resp(e),
         },
         IpcRequest::DeleteApp { slug } => match runtime.delete_app(&slug).await {
-            Ok(()) => IpcResponse::Ok {
-                message: format!("deleted app '{slug}'"),
-            },
+            Ok(()) => {
+                refresh_cert_domains(runtime, meta, cert_domains_tx);
+                IpcResponse::Ok {
+                    message: format!("deleted app '{slug}'"),
+                }
+            }
             Err(e) => err_resp(e),
         },
         IpcRequest::GetConfig { slug } => match runtime.db().get_app(&slug) {

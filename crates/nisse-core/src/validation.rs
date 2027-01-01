@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-const RESERVED_SLUGS: &[&str] = &["nisse", "admin", "api", "www", "localhost"];
+const RESERVED_SLUGS: &[&str] = &["nisse", "admin", "api", "localhost"];
 
 /// Validates an app slug: 2..=40 chars, lowercase ASCII alphanumeric and hyphens,
 /// starting and ending with an alphanumeric character.
@@ -118,6 +118,7 @@ mod tests {
     #[test]
     fn slug_validation_rules() {
         assert!(validate_slug("notes").is_ok());
+        assert!(validate_slug("www").is_ok());
         assert!(validate_slug("my-app-2").is_ok());
         assert!(validate_slug("a").is_err());
         assert!(validate_slug("-bad").is_err());

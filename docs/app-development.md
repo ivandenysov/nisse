@@ -63,12 +63,27 @@ Every app runs inside a hardened gVisor (`runsc --platform=systrap`) sandbox:
 - **Networking**: Sandboxes run with `--network=none` and serve incoming HTTP requests exclusively over `/run/nisse/app.sock`.
 - **Logging**: Write logs to `stdout` / `stderr`; `nisse` timestamps, rotates, and persists them to `nisse logs <slug> [-f]`.
 
-## Reference Example
+## Packaging a Static Site
 
-See [`examples/notes`](../examples/notes) for a complete, minimal Rust app implementing this contract:
+To deploy any folder of static assets (HTML, CSS, JS, images, nested folders) as a single `nisse` binary with zero Rust code, install [`nisse-static-site-wrapper`](../crates/nisse-static-site-wrapper) and run one command:
+
+```bash
+cargo install nisse-static-site-wrapper
+nisse-static-site-wrapper ./path/to/site -o ./blog
+
+sudo nisse app create www
+sudo nisse deploy www ./blog
+```
+
+`nisse-static-site-wrapper` packs the directory into a self-contained Linux ELF binary matching the host CPU architecture (`aarch64` or `x86_64`). When `nisse` runs it inside gVisor, it loads the embedded files into memory, sets MIME types via `mime_guess`, supports `ETag` (`304 Not Modified`), handles directory index URLs (`/post` → `308` `/post/` → `post/index.html`), serves optional `404.html`, and responds `200 OK` on `/health`.
+
+## Reference Examples
+
+- [`examples/static-site`](../examples/static-site) — Sample static HTML/CSS directory packaged with `nisse-static-site-wrapper`.
+- [`examples/notes`](../examples/notes) — Minimal Rust + SQLite web app with embedded HTML/JS:
 
 ```bash
 cargo build --release -p notes
-nisse app create notes
-nisse deploy notes target/release/notes
+sudo nisse app create notes
+sudo nisse deploy notes target/release/notes
 ```

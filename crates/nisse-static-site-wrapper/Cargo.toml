@@ -1,0 +1,27 @@
+[package]
+name = "nisse-static-site-wrapper"
+description = "Pack any directory of static HTML/CSS/JS assets into a single nisse-compatible Linux web server binary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["nisse", "static-site", "self-hosted", "single-binary"]
+categories = ["command-line-utilities", "web-programming::http-server"]
+
+[[bin]]
+name = "nisse-static-site-wrapper"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+mime_guess.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tokio.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,45 +1,58 @@
 # nisse
 
-Fast, low-RAM, opinionated self-hosted runtime for deploying public single-binary + SQLite web apps inside hardened, air-gapped **gVisor** sandboxes.
+Fast, low-RAM, opinionated self-hosted runtime for deploying public single-binary + SQLite web apps inside hardened, air-gapped **gVisor** sandboxes on a Linux VPS.
 
 ## Features (Phase 1 MVP)
 
-- **Single Rust binary** (`nisse`) combining the reverse proxy, automatic Let's Encrypt TLS (`rustls-acme`), healthcheck supervisor, SQLite backup/rollback engine, and SSH CLI.
+- **Single Rust binary** (`nisse`) combining the HTTPS reverse proxy, automatic Let's Encrypt TLS (`rustls-acme` with live SAN reload and `:80` → HTTPS `308` redirect), healthcheck supervisor, SQLite backup/rollback engine, and SSH CLI.
+- **Simple domain routing (`app name === subdomain`)**: app `notes` serves `notes.<domain>`, and the special app slug **`www`** serves the apex `<domain>` while returning a `308 Permanent Redirect` from `www.<domain>` → `<domain>`.
 - **Hardened gVisor isolation** (`runsc --platform=systrap --network=none --host-uds=create --directfs=false --oci-seccomp=true`):
-  - Runs on any Linux host (Cloud VPS, Mac Mini Linux VM, Raspberry Pi, old laptop).
+  - Runs on any Linux VPS without `/dev/kvm` or Docker.
   - Air-gapped sandboxes (`--network=none`) receive incoming HTTP/WebSocket traffic exclusively over per-app Unix domain sockets (`/run/nisse/app.sock`).
-  - Minimal read-only distroless base rootfs, dropped capabilities, `noexec` `/data` and `/tmp`, and cgroups v2 memory/CPU/PID limits.
+  - Minimal read-only distroless base rootfs, dropped capabilities, `noexec` `/data` and `/tmp`, non-root UID `1000`, and cgroups v2 memory/CPU/PID limits.
 - **Safe stop-and-swap deploys & instant rollbacks**:
   - Snapshots `/data/app.db` online via `VACUUM INTO` (`.db.zst`) before every deploy.
   - Boots the new binary in an isolated test sandbox against a cloned copy of `app.db` and checks `GET /health` before touching the live app.
   - Rolls back binary-only or binary + pre-deploy SQLite snapshot in one command.
 
-## Quickstart
+## Install
 
 ```bash
-# 1. Build nisse and the starter example app
-cargo build --release -p nisse -p notes
-
-# 2. Install verified gVisor (runsc) and build the minimal distroless base rootfs
-./target/release/nisse setup
-./target/release/nisse doctor
-
-# 3. Start the daemon (HTTP on :8080 locally, or add --domain example.com --tls for HTTPS)
-./target/release/nisse serve --port 8080
+cargo install nisse
+# Optional: one-command static site packer for HTML/CSS/JS folders
+cargo install nisse-static-site-wrapper
 ```
 
-In a second terminal:
+Or build from source:
 
 ```bash
-# 4. Register an app and deploy the compiled binary
-./target/release/nisse app create notes
-./target/release/nisse deploy notes ./target/release/notes
-
-# 5. Inspect status, logs, and test the live app
-./target/release/nisse ps
-curl -H 'Host: notes.localhost:8080' http://127.0.0.1:8080/health
-./target/release/nisse logs notes -f
+cargo build --release -p nisse -p nisse-static-site-wrapper -p notes
 ```
+
+## Quickstart (on a Linux VPS)
+
+> `nisse` runs as `root` (or via `sudo`) so it can bind ports `80`/`443` and enforce cgroups v2 limits + UID `1000` inside gVisor sandboxes.
+
+```bash
+# 1. Install verified gVisor (runsc) and build the minimal distroless base rootfs
+sudo nisse setup
+sudo nisse doctor
+
+# 2. Start the HTTPS daemon in the background (Let's Encrypt TLS on :443 + HTTP :80 -> HTTPS 308)
+sudo nisse serve --domain example.com
+
+# 3. Pack a static site directory into a single binary and deploy as `www` (apex domain)
+nisse-static-site-wrapper ./examples/static-site -o ./blog
+sudo nisse app create www
+sudo nisse deploy www ./blog
+
+# 4. Inspect status, logs, and verify the live app
+sudo nisse ps
+curl -i https://example.com/health
+sudo nisse logs www -f
+```
+
+For `systemd` auto-start across reboots, see [deploy/nisse.service](deploy/nisse.service) (uses `--foreground`).
 
 ## CLI Reference
 
@@ -47,7 +60,8 @@ curl -H 'Host: notes.localhost:8080' http://127.0.0.1:8080/health
 | :--- | :--- |
 | `nisse setup` | Download verified `runsc` and build the RO distroless base rootfs |
 | `nisse doctor` | Verify kernel, cgroups v2, hardened `runsc`, and base rootfs |
-| `nisse serve [--port 8080] [--domain D --tls]` | Run reverse proxy, healthcheck supervisor, and local IPC socket |
+| `nisse serve --domain D [--foreground]` | Start HTTPS daemon (`:443` Let's Encrypt, `:80` → HTTPS `308`, supervisor, local IPC) |
+| `nisse shutdown` | Stop the background `nisse` daemon and all running app sandboxes |
 | `nisse app create <slug>` / `delete <slug>` | Register or delete an app |
 | `nisse config show <slug>` | View per-app resource limits (`memory_mb`, `cpu_millicores`) |
 | `nisse config set <slug> memory_mb=256 cpu_millicores=500` | Update per-app resource limits |
@@ -61,4 +75,4 @@ curl -H 'Host: notes.localhost:8080' http://127.0.0.1:8080/health
 
 ## Building Apps for `nisse`
 
-See [docs/app-development.md](docs/app-development.md) and [`examples/notes`](examples/notes).
+See [docs/app-development.md](docs/app-development.md), [`examples/static-site`](examples/static-site), and [`examples/notes`](examples/notes).

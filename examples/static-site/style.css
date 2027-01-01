@@ -1,0 +1,13 @@
+:root {
+  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+  color-scheme: dark light;
+}
+main {
+  max-width: 640px;
+  margin: 3rem auto;
+  padding: 0 1rem;
+  line-height: 1.6;
+}
+code {
+  font-family: ui-monospace, SFMono-Regular, monospace;
+}
