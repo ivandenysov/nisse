@@ -19,20 +19,22 @@ Fast, low-RAM, opinionated self-hosted runtime for deploying public single-binar
 
 ```bash
 cargo install nisse
+# Optional: one-command static site packer for HTML/CSS/JS folders
+cargo install nisse-static-site-wrapper
 ```
 
 Or build from source:
 
 ```bash
-cargo build --release -p nisse -p notes -p static-site
+cargo build --release -p nisse -p nisse-static-site-wrapper -p notes
 ```
 
 ## Quickstart
 
 ```bash
 # 1. Install verified gVisor (runsc) and build the minimal distroless base rootfs
-nisse setup
-nisse doctor
+sudo nisse setup
+sudo nisse doctor
 
 # 2. Start the HTTPS daemon (Let's Encrypt TLS on :443 + HTTP -> HTTPS 308 on :80)
 sudo nisse serve --domain ivand.net --acme-email you@example.com
@@ -41,9 +43,10 @@ sudo nisse serve --domain ivand.net --acme-email you@example.com
 In a second terminal:
 
 ```bash
-# 3. Register an app (`www` claims the apex domain; any other slug gets <slug>.<domain>)
+# 3. Pack a static site directory into a single binary and deploy as `www` (apex domain)
+nisse-static-site-wrapper ./examples/static-site -o ./blog
 sudo nisse app create www
-sudo nisse deploy www ./target/release/static-site
+sudo nisse deploy www ./blog
 
 # 4. Inspect status, logs, and test the live app
 sudo nisse ps
