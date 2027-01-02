@@ -1,0 +1,32 @@
+{% extends "auth/base.html" %}
+
+{% block title %}Sign in — {{ domain }}{% endblock %}
+
+{% block content %}
+<h1>Sign in</h1>
+<p class="sub">{{ domain }}</p>
+<noscript>
+  <div class="err">JavaScript is required to verify your browser and sign in.</div>
+</noscript>
+{% if let Some(msg) = notice %}
+<div class="ok">{{ msg }}</div>
+{% endif %}
+{% if let Some(err) = error %}
+<div class="err">{{ err }}</div>
+{% endif %}
+<form id="auth-form" method="post" action="/login">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}" autocomplete="off" />
+  <input type="hidden" name="next" value="{{ next }}" autocomplete="off" />
+  <input type="hidden" id="altcha-input" name="altcha" value="" autocomplete="off" />
+  <label for="username">Username</label>
+  <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus />
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required />
+  <button id="submit-btn" type="submit">Sign in</button>
+  <div id="pow-status" class="hint"></div>
+</form>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ js_src }}" defer></script>
+{% endblock %}

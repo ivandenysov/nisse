@@ -1,6 +1,10 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
-use nisse_core::{AppStatus, AppSummary, DataPaths, IpcRequest, IpcResponse, MetricsSample, SystemStatus};
+use crate::auth::{generate_secret_token, AuthProtection};
+use nisse_core::{
+    sha256_hex, AppStatus, AppSummary, DataPaths, IpcRequest, IpcResponse, MetricsSample,
+    SystemStatus, TokenLinkResponse,
+};
 use nisse_runtime::deploy::live_sandbox_id;
 use nisse_runtime::{MetricsRegistry, RuntimeManager};
 use std::fs;
@@ -28,11 +32,15 @@ impl DaemonMeta {
     }
 }
 
+const INVITE_TTL_SECS: i64 = 24 * 3600;
+const RESET_TTL_SECS: i64 = 3600;
+
 /// Starts the local `0600` Unix domain socket server at `<data_root>/nisse.sock`.
 pub async fn serve_ipc(
     paths: DataPaths,
     runtime: Arc<RuntimeManager>,
     metrics: MetricsRegistry,
+    protection: Arc<AuthProtection>,
     meta: Arc<DaemonMeta>,
     cert_domains_tx: watch::Sender<Vec<String>>,
 ) -> Result<()> {
@@ -49,10 +57,13 @@ pub async fn serve_ipc(
         let (stream, _) = listener.accept().await?;
         let runtime = runtime.clone();
         let metrics = metrics.clone();
+        let protection = protection.clone();
         let meta = meta.clone();
         let cert_domains_tx = cert_domains_tx.clone();
         tokio::spawn(async move {
-            if let Err(err) = handle_client(stream, runtime, metrics, meta, cert_domains_tx).await {
+            if let Err(err) =
+                handle_client(stream, runtime, metrics, protection, meta, cert_domains_tx).await
+            {
                 error!(error = %err, "IPC client error");
             }
         });
@@ -63,6 +74,7 @@ async fn handle_client(
     stream: UnixStream,
     runtime: Arc<RuntimeManager>,
     metrics: MetricsRegistry,
+    protection: Arc<AuthProtection>,
     meta: Arc<DaemonMeta>,
     cert_domains_tx: watch::Sender<Vec<String>>,
 ) -> Result<()> {
@@ -75,7 +87,7 @@ async fn handle_client(
     }
 
     let response = match serde_json::from_str::<IpcRequest>(&line) {
-        Ok(req) => dispatch(req, &runtime, &metrics, &meta, &cert_domains_tx).await,
+        Ok(req) => dispatch(req, &runtime, &metrics, &protection, &meta, &cert_domains_tx).await,
         Err(err) => IpcResponse::Error {
             message: format!("invalid IPC request: {err}"),
         },
@@ -104,6 +116,7 @@ async fn dispatch(
     req: IpcRequest,
     runtime: &RuntimeManager,
     metrics_reg: &MetricsRegistry,
+    protection: &AuthProtection,
     meta: &DaemonMeta,
     cert_domains_tx: &watch::Sender<Vec<String>>,
 ) -> IpcResponse {
@@ -177,9 +190,10 @@ async fn dispatch(
             slug,
             memory_mb,
             cpu_millicores,
+            access,
         } => match runtime
             .db()
-            .update_app_config(&slug, memory_mb, cpu_millicores)
+            .update_app_config(&slug, memory_mb, cpu_millicores, access)
         {
             Ok(app) => IpcResponse::App(app),
             Err(e) => err_resp(e),
@@ -239,6 +253,87 @@ async fn dispatch(
                 Err(e) => err_resp(e),
             }
         }
+        IpcRequest::UserCreate { admin } => match generate_secret_token() {
+            Ok(raw_token) => {
+                let hash = sha256_hex(raw_token.as_bytes());
+                match runtime.db().create_invite_token(&hash, admin, INVITE_TTL_SECS) {
+                    Ok(rec) => IpcResponse::TokenLink(TokenLinkResponse {
+                        url: format!("https://auth.{}/invite/{raw_token}", meta.domain),
+                        expires_at: rec.expires_at,
+                    }),
+                    Err(e) => err_resp(e),
+                }
+            }
+            Err(e) => err_resp(e),
+        },
+        IpcRequest::UserResetPassword { username } => match generate_secret_token() {
+            Ok(raw_token) => {
+                let hash = sha256_hex(raw_token.as_bytes());
+                match runtime
+                    .db()
+                    .create_reset_token(&username, &hash, RESET_TTL_SECS)
+                {
+                    Ok((user, rec)) => {
+                        protection.clear_username_cooldown(&user.username);
+                        IpcResponse::TokenLink(TokenLinkResponse {
+                            url: format!("https://auth.{}/reset/{raw_token}", meta.domain),
+                            expires_at: rec.expires_at,
+                        })
+                    }
+                    Err(e) => err_resp(e),
+                }
+            }
+            Err(e) => err_resp(e),
+        },
+        IpcRequest::UserDelete { username } => match runtime.db().delete_user_by_username(&username) {
+            Ok(()) => {
+                protection.clear_username_cooldown(&username);
+                IpcResponse::Ok {
+                    message: format!("deleted user '{username}' and revoked all sessions"),
+                }
+            }
+            Err(e) => err_resp(e),
+        },
+        IpcRequest::UserList => match runtime.db().list_users() {
+            Ok(users) => IpcResponse::Users(users),
+            Err(e) => err_resp(e),
+        },
+        IpcRequest::UserSetAdmin { username, admin } => {
+            match runtime.db().set_user_admin(&username, admin) {
+                Ok(user) => IpcResponse::User(user),
+                Err(e) => err_resp(e),
+            }
+        }
+        IpcRequest::AccessGrant { slug, username } => {
+            match runtime.db().grant_app_access(&slug, &username) {
+                Ok(()) => IpcResponse::Ok {
+                    message: format!("granted '{username}' access to '{slug}'"),
+                },
+                Err(e) => err_resp(e),
+            }
+        }
+        IpcRequest::AccessRevoke { slug, username } => {
+            match runtime.db().revoke_app_access(&slug, &username) {
+                Ok(()) => IpcResponse::Ok {
+                    message: format!("revoked '{username}' access to '{slug}'"),
+                },
+                Err(e) => err_resp(e),
+            }
+        }
+        IpcRequest::AccessList { slug } => match runtime.db().get_app(&slug) {
+            Ok(Some(app)) => match runtime.db().list_app_access(&slug) {
+                Ok(users) => IpcResponse::AccessList {
+                    slug,
+                    access: app.access,
+                    users,
+                },
+                Err(e) => err_resp(e),
+            },
+            Ok(None) => IpcResponse::Error {
+                message: format!("app '{slug}' not found"),
+            },
+            Err(e) => err_resp(e),
+        },
     }
 }
 

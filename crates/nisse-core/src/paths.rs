@@ -39,6 +39,10 @@ impl DataPaths {
         self.root.join("nisse.db")
     }
 
+    pub fn auth_key_path(&self) -> PathBuf {
+        self.root.join("auth.key")
+    }
+
     pub fn ipc_socket_path(&self) -> PathBuf {
         self.root.join("nisse.sock")
     }

@@ -1,0 +1,12 @@
+{% extends "auth/base.html" %}
+
+{% block title %}Account — {{ domain }}{% endblock %}
+
+{% block content %}
+<h1>Signed in</h1>
+<p class="sub">Signed in to <strong>{{ domain }}</strong> as <strong>{{ username }}</strong> ({% if is_admin %}admin{% else %}user{% endif %}).</p>
+<form method="post" action="/logout">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}" autocomplete="off" />
+  <button type="submit">Sign out</button>
+</form>
+{% endblock %}

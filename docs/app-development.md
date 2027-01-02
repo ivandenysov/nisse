@@ -63,6 +63,20 @@ Every app runs inside a hardened gVisor (`runsc --platform=systrap`) sandbox:
 - **Networking**: Sandboxes run with `--network=none` and serve incoming HTTP requests exclusively over `/run/nisse/app.sock`.
 - **Logging**: Write logs to `stdout` / `stderr`; `nisse` timestamps, rotates, and persists them to `nisse logs <slug> [-f]`.
 
+### 5. Authentication & User Identity Headers
+
+`nisse` manages shared authentication and per-app access control at the reverse proxy (`https://auth.<domain>`). Apps receive verified user headers whenever a signed-in user makes a request (and all client-supplied `X-Nisse-*` headers are stripped before forwarding):
+
+| Header | Example | Notes |
+| :--- | :--- | :--- |
+| `X-Nisse-User` | `alice` | Authenticated username |
+| `X-Nisse-User-Id` | `usr_9f3c...` | Stable unique user ID |
+| `X-Nisse-Role` | `admin` or `user` | Platform role (`admin` has access to all apps) |
+
+- Private apps (the default for new apps) require sign-in plus either admin role or an explicit `nisse access grant <slug> <username>` before any request reaches your binary.
+- Public apps (`nisse config set <slug> access=public`) allow anonymous requests (with no `X-Nisse-*` headers) and attach verified `X-Nisse-*` headers when the visitor is signed in.
+- The `nisse_session` SSO cookie is stripped from inbound `Cookie` headers before forwarding, and upstream `Set-Cookie` headers may only set host-only app cookies.
+
 ## Packaging a Static Site
 
 To deploy any folder of static assets (HTML, CSS, JS, images, nested folders) as a single `nisse` binary with zero Rust code, install [`nisse-static-site-wrapper`](../crates/nisse-static-site-wrapper) and run one command:

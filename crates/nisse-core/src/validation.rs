@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-const RESERVED_SLUGS: &[&str] = &["nisse", "admin", "api", "localhost"];
+const RESERVED_SLUGS: &[&str] = &["nisse", "admin", "api", "auth", "localhost"];
 
 /// Validates an app slug: 2..=40 chars, lowercase ASCII alphanumeric and hyphens,
 /// starting and ending with an alphanumeric character.
@@ -92,6 +92,43 @@ pub fn validate_elf_for_host(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Validates and normalizes a username: 3..=32 chars, ASCII lowercase letters,
+/// digits, hyphens, and underscores, starting with an alphanumeric character.
+pub fn validate_username(raw: &str) -> Result<String> {
+    let username = raw.trim().to_ascii_lowercase();
+    if username.len() < 3 || username.len() > 32 {
+        bail!("username must be between 3 and 32 characters");
+    }
+    let bytes = username.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        bail!("username must start with a letter or digit");
+    }
+    for &b in bytes {
+        if !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
+            bail!("username may only contain letters, digits, hyphens, and underscores");
+        }
+    }
+    Ok(username)
+}
+
+/// Enforces minimum/maximum password length (12..=128 characters).
+pub fn validate_password(password: &str) -> Result<()> {
+    let len = password.chars().count();
+    if len < 12 {
+        bail!("password must be at least 12 characters long");
+    }
+    if len > 128 {
+        bail!("password must be at most 128 characters long");
+    }
+    Ok(())
+}
+
+/// Computes the lowercase hex SHA-256 digest of a byte slice.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Computes the lowercase hex SHA-256 digest of a file.
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut file =
@@ -126,6 +163,20 @@ mod tests {
         assert!(validate_slug("BadCase").is_err());
         assert!(validate_slug("bad_under").is_err());
         assert!(validate_slug("nisse").is_err());
+        assert!(validate_slug("auth").is_err());
+    }
+
+    #[test]
+    fn username_and_password_validation() {
+        assert_eq!(validate_username("Alice_1").unwrap(), "alice_1");
+        assert_eq!(validate_username("bob-2").unwrap(), "bob-2");
+        assert!(validate_username("ab").is_err());
+        assert!(validate_username("-bad").is_err());
+        assert!(validate_username("bad@mail.com").is_err());
+
+        assert!(validate_password("short").is_err());
+        assert!(validate_password("correct-horse-battery-staple").is_ok());
+        assert!(validate_password(&"a".repeat(129)).is_err());
     }
 
     #[test]

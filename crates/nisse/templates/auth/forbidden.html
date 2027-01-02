@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Access denied — {{ slug }}</title>
+  <style>{{ css|safe }}</style>
+</head>
+<body>
+  <main>
+    <h1>Access denied</h1>
+    <p class="sub"><strong>{{ username }}</strong> does not have access to <code>{{ slug }}</code>.</p>
+    <a class="btn" href="https://auth.{{ domain }}/">Manage account / Sign out</a>
+  </main>
+</body>
+</html>
