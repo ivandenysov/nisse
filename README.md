@@ -95,3 +95,7 @@ For `systemd` auto-start across reboots, see [deploy/nisse.service](deploy/nisse
 ## Building Apps for `nisse`
 
 See [docs/app-development.md](docs/app-development.md), [`examples/static-site`](examples/static-site), and [`examples/notes`](examples/notes).
+
+## License
+
+`nisse` is licensed under [AGPL-3.0-only](LICENSE). Examples under `examples/` are MIT-licensed; apps you build and deploy on `nisse` may use any license you choose.
