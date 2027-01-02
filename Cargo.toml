@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/ivandenysov/nisse"
@@ -57,6 +57,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 urlencoding = "2.1"
 zstd = "0.13"
 
-nisse-core = { version = "0.2.0", path = "crates/nisse-core" }
-nisse-sandbox = { version = "0.2.0", path = "crates/nisse-sandbox" }
-nisse-runtime = { version = "0.2.0", path = "crates/nisse-runtime" }
+nisse-core = { version = "0.3.0", path = "crates/nisse-core" }
+nisse-sandbox = { version = "0.3.0", path = "crates/nisse-sandbox" }
+nisse-runtime = { version = "0.3.0", path = "crates/nisse-runtime" }
