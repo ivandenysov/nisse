@@ -1,3 +1,4 @@
+mod auth;
 mod ipc;
 mod logs;
 mod proxy;
@@ -6,7 +7,11 @@ mod tls;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
-use nisse_core::{DataPaths, Database, IpcRequest, IpcResponse};
+use crate::auth::{
+    build_auth_layer, spawn_auth_cleanup, AuthKeys, AuthProtection, AuthState, CsrfService,
+    NisseAuthBackend, PasswordService, SqliteSessionStore,
+};
+use nisse_core::{AppAccess, DataPaths, Database, IpcRequest, IpcResponse};
 use nisse_runtime::{spawn_supervisor, MetricsRegistry, RoutingTable, RuntimeManager};
 use nisse_sandbox::gvisor::{run_doctor, GvisorBackend};
 use nisse_sandbox::rootfs::{build_distroless_base, ensure_runsc};
@@ -16,7 +21,7 @@ use std::sync::Arc;
 use tracing::info;
 
 use crate::ipc::{send_ipc, serve_ipc, DaemonMeta};
-use crate::proxy::ProxyState;
+use crate::proxy::build_https_router;
 
 #[derive(Parser)]
 #[command(
@@ -109,6 +114,48 @@ enum Commands {
         #[command(subcommand)]
         action: BackupAction,
     },
+    /// Manage shared users across all apps (invite links, password resets, deletion)
+    User {
+        #[command(subcommand)]
+        action: UserAction,
+    },
+    /// Manage per-user access grants for private apps
+    Access {
+        #[command(subcommand)]
+        action: AccessAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum UserAction {
+    /// Generate a single-use 24h invite URL where a user sets their username and password
+    Create {
+        /// Grant admin privileges (access to all apps and future admin panel)
+        #[arg(long)]
+        admin: bool,
+    },
+    /// Revoke all sessions for a user and generate a single-use 1h password reset URL
+    ResetPassword { username: String },
+    /// Permanently delete a user and revoke all active sessions
+    Delete { username: String },
+    /// List registered users
+    List,
+    /// Promote or demote a user's admin role
+    SetAdmin {
+        username: String,
+        #[arg(action = clap::ArgAction::Set)]
+        admin: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccessAction {
+    /// Grant a user access to a private app
+    Grant { slug: String, username: String },
+    /// Revoke a user's explicit access grant from a private app
+    Revoke { slug: String, username: String },
+    /// Show visibility and granted users for an app
+    List { slug: String },
 }
 
 #[derive(Subcommand)]
@@ -123,10 +170,10 @@ enum AppAction {
 enum ConfigAction {
     /// Show resource limits and configuration for an app
     Show { slug: String },
-    /// Set resource limits using key=value pairs (memory_mb=256 cpu_millicores=500)
+    /// Set app configuration using key=value pairs (memory_mb=256 cpu_millicores=500 access=public|private)
     Set {
         slug: String,
-        /// Assignments such as memory_mb=256 cpu_millicores=500
+        /// Assignments such as memory_mb=256 cpu_millicores=500 access=public
         #[arg(required = true)]
         pairs: Vec<String>,
     },
@@ -146,8 +193,9 @@ enum BackupAction {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "nisse=info,nisse_runtime=info,nisse_sandbox=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "nisse=info,nisse_runtime=info,nisse_sandbox=info".into()
+            }),
         )
         .with_target(false)
         .init();
@@ -216,6 +264,21 @@ async fn main() -> Result<()> {
             std::fs::write(&pid_path, format!("{}\n", std::process::id()))?;
 
             let db = Database::open(&paths.db_path())?;
+            let auth_keys = AuthKeys::load_or_create(&paths.auth_key_path())?;
+            let passwords = PasswordService::new(auth_keys.pepper)?;
+            let protection = Arc::new(AuthProtection::new(&auth_keys));
+            let session_store = SqliteSessionStore::new(db.clone());
+            let auth_backend = NisseAuthBackend::new(db.clone(), passwords.clone());
+            let auth_layer = build_auth_layer(session_store, auth_backend, &domain);
+            let auth_state = AuthState {
+                db: db.clone(),
+                passwords,
+                protection: protection.clone(),
+                csrf: CsrfService::new(auth_keys.csrf_hmac_key),
+                base_domain: domain.clone(),
+            };
+            spawn_auth_cleanup(db.clone(), protection.clone());
+
             let backend = Arc::new(GvisorBackend::new(paths.clone())?);
             let routes = RoutingTable::new();
             let metrics = MetricsRegistry::new();
@@ -251,20 +314,31 @@ async fn main() -> Result<()> {
             let ipc_paths = paths.clone();
             let ipc_runtime = runtime.clone();
             let ipc_metrics = metrics.clone();
+            let ipc_protection = protection.clone();
             let ipc_meta = meta.clone();
             tokio::spawn(async move {
-                if let Err(err) =
-                    serve_ipc(ipc_paths, ipc_runtime, ipc_metrics, ipc_meta, cert_domains_tx).await
+                if let Err(err) = serve_ipc(
+                    ipc_paths,
+                    ipc_runtime,
+                    ipc_metrics,
+                    ipc_protection,
+                    ipc_meta,
+                    cert_domains_tx,
+                )
+                .await
                 {
                     tracing::error!(error = %err, "IPC server terminated");
                 }
             });
 
-            let proxy_state = ProxyState {
+            let https_app = build_https_router(
+                db.clone(),
                 routes,
                 metrics,
-                base_domain: domain.clone(),
-            };
+                domain.clone(),
+                auth_state,
+                auth_layer,
+            );
 
             let shutdown_rt = runtime.clone();
             let sock_to_clean = paths.ipc_socket_path();
@@ -284,7 +358,7 @@ async fn main() -> Result<()> {
                 cert_domains_rx,
                 !acme_staging,
                 &paths,
-                proxy_state,
+                https_app,
             );
 
             tokio::select! {
@@ -321,6 +395,7 @@ async fn main() -> Result<()> {
             ConfigAction::Set { slug, pairs } => {
                 let mut memory_mb = None;
                 let mut cpu_millicores = None;
+                let mut access = None;
                 for pair in pairs {
                     let (k, v) = pair
                         .split_once('=')
@@ -333,8 +408,11 @@ async fn main() -> Result<()> {
                             cpu_millicores =
                                 Some(v.parse::<u64>().context("invalid cpu_millicores")?);
                         }
+                        "access" => {
+                            access = Some(AppAccess::parse(v)?);
+                        }
                         other => bail!(
-                            "unknown config key '{other}' (supported: memory_mb, cpu_millicores)"
+                            "unknown config key '{other}' (supported: memory_mb, cpu_millicores, access)"
                         ),
                     }
                 }
@@ -344,6 +422,7 @@ async fn main() -> Result<()> {
                         slug,
                         memory_mb,
                         cpu_millicores,
+                        access,
                     },
                 )
                 .await?;
@@ -418,6 +497,42 @@ async fn main() -> Result<()> {
                 print_response(resp)
             }
         },
+        Commands::User { action } => match action {
+            UserAction::Create { admin } => {
+                let resp = send_ipc(&paths, &IpcRequest::UserCreate { admin }).await?;
+                print_response(resp)
+            }
+            UserAction::ResetPassword { username } => {
+                let resp = send_ipc(&paths, &IpcRequest::UserResetPassword { username }).await?;
+                print_response(resp)
+            }
+            UserAction::Delete { username } => {
+                let resp = send_ipc(&paths, &IpcRequest::UserDelete { username }).await?;
+                print_response(resp)
+            }
+            UserAction::List => {
+                let resp = send_ipc(&paths, &IpcRequest::UserList).await?;
+                print_response(resp)
+            }
+            UserAction::SetAdmin { username, admin } => {
+                let resp = send_ipc(&paths, &IpcRequest::UserSetAdmin { username, admin }).await?;
+                print_response(resp)
+            }
+        },
+        Commands::Access { action } => match action {
+            AccessAction::Grant { slug, username } => {
+                let resp = send_ipc(&paths, &IpcRequest::AccessGrant { slug, username }).await?;
+                print_response(resp)
+            }
+            AccessAction::Revoke { slug, username } => {
+                let resp = send_ipc(&paths, &IpcRequest::AccessRevoke { slug, username }).await?;
+                print_response(resp)
+            }
+            AccessAction::List { slug } => {
+                let resp = send_ipc(&paths, &IpcRequest::AccessList { slug }).await?;
+                print_response(resp)
+            }
+        },
     }
 }
 
@@ -438,6 +553,7 @@ fn print_response(resp: IpcResponse) -> Result<()> {
         IpcResponse::App(a) => {
             println!("slug:           {}", a.slug);
             println!("status:         {}", a.status.as_str());
+            println!("access:         {}", a.access.as_str());
             println!(
                 "active_release: {}",
                 a.active_release_id.as_deref().unwrap_or("-")
@@ -452,8 +568,8 @@ fn print_response(resp: IpcResponse) -> Result<()> {
                 return Ok(());
             }
             println!(
-                "{:<16} {:<10} {:<24} {:<10} {:<8} {}",
-                "SLUG", "STATUS", "RELEASE", "RAM", "REQS", "URL"
+                "{:<16} {:<10} {:<8} {:<24} {:<10} {:<8} {}",
+                "SLUG", "STATUS", "ACCESS", "RELEASE", "RAM", "REQS", "URL"
             );
             for item in apps {
                 let ram = item
@@ -467,9 +583,10 @@ fn print_response(resp: IpcResponse) -> Result<()> {
                     .map(|m| m.req_count.to_string())
                     .unwrap_or_else(|| "-".into());
                 println!(
-                    "{:<16} {:<10} {:<24} {:<10} {:<8} {}",
+                    "{:<16} {:<10} {:<8} {:<24} {:<10} {:<8} {}",
                     item.app.slug,
                     item.app.status.as_str(),
+                    item.app.access.as_str(),
                     item.app.active_release_id.as_deref().unwrap_or("-"),
                     ram,
                     reqs,
@@ -534,6 +651,54 @@ fn print_response(resp: IpcResponse) -> Result<()> {
                     b.release_id.as_deref().unwrap_or("-"),
                     fmt_ts(b.created_at)
                 );
+            }
+            Ok(())
+        }
+        IpcResponse::TokenLink(link) => {
+            println!("One-time link (expires {}):", fmt_ts(link.expires_at));
+            println!("  {}", link.url);
+            Ok(())
+        }
+        IpcResponse::User(u) => {
+            println!("id:       {}", u.id);
+            println!("username: {}", u.username);
+            println!("role:     {}", if u.is_admin { "admin" } else { "user" });
+            println!("sessions: {}", u.active_sessions);
+            Ok(())
+        }
+        IpcResponse::Users(users) => {
+            if users.is_empty() {
+                println!("No users yet. Generate an invite link with: nisse user create --admin");
+                return Ok(());
+            }
+            println!(
+                "{:<20} {:<8} {:<10} {}",
+                "USERNAME", "ROLE", "SESSIONS", "CREATED"
+            );
+            for u in users {
+                println!(
+                    "{:<20} {:<8} {:<10} {}",
+                    u.username,
+                    if u.is_admin { "admin" } else { "user" },
+                    u.active_sessions,
+                    fmt_ts(u.created_at)
+                );
+            }
+            Ok(())
+        }
+        IpcResponse::AccessList {
+            slug,
+            access,
+            users,
+        } => {
+            println!("app:    {slug}");
+            println!("access: {}", access.as_str());
+            if access == AppAccess::Public {
+                println!("users:  (public — accessible to everyone)");
+            } else if users.is_empty() {
+                println!("users:  (admins only)");
+            } else {
+                println!("users:  {} (+ all admins)", users.join(", "));
             }
             Ok(())
         }

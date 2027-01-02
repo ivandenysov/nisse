@@ -1,5 +1,8 @@
 use anyhow::{bail, Context, Result};
 use arc_swap::ArcSwap;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::Router;
 use futures_util::StreamExt;
 use hyper::body::Incoming;
 use hyper::header::HOST;
@@ -23,19 +26,20 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use tower::ServiceExt;
 use tracing::{error, info, warn};
 
-use crate::proxy::{handle_request, redirect_response, ProxyBody, ProxyState};
+use crate::proxy::redirect_response;
 
 /// Computes the deterministic sorted list of SAN domains for Let's Encrypt.
 ///
-/// Always includes `<base_domain>`. When app `www` exists, also includes `www.<base_domain>`
-/// (so `https://www.<base_domain>` presents a valid certificate while returning `308` to apex).
-/// Every other app `<slug>` adds `<slug>.<base_domain>`.
+/// Always includes `<base_domain>` and `auth.<base_domain>`. When app `www` exists,
+/// also includes `www.<base_domain>`. Every other app `<slug>` adds `<slug>.<base_domain>`.
 pub fn compute_cert_domains(base_domain: &str, app_slugs: &[String]) -> Vec<String> {
     let base = base_domain.trim().to_ascii_lowercase();
     let mut set = BTreeSet::new();
     set.insert(base.clone());
+    set.insert(format!("auth.{base}"));
     for slug in app_slugs {
         if slug == "www" {
             set.insert(format!("www.{base}"));
@@ -140,7 +144,7 @@ pub async fn serve_http_redirect(addr: SocketAddr, base_domain: String) -> Resul
                         .map(|pq| pq.as_str())
                         .unwrap_or("/");
                     let location = build_https_redirect_location(host, pq, &base_domain);
-                    Ok::<Response<ProxyBody>, Infallible>(redirect_response(
+                    Ok::<Response<Body>, Infallible>(redirect_response(
                         StatusCode::PERMANENT_REDIRECT,
                         &location,
                     ))
@@ -208,7 +212,7 @@ pub async fn serve_https_acme(
     mut domains_rx: watch::Receiver<Vec<String>>,
     production: bool,
     paths: &DataPaths,
-    state: ProxyState,
+    app: Router,
 ) -> Result<()> {
     let initial_domains = domains_rx.borrow().clone();
     if initial_domains.is_empty() {
@@ -237,7 +241,6 @@ pub async fn serve_https_acme(
     app_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     let app_cfg = Arc::new(app_cfg);
 
-    // Background supervisor driving the ACME state machine and reloading on domain list changes
     let certs_dir = paths.certs_dir();
     let resolver_driver = resolver.clone();
     tokio::spawn(async move {
@@ -290,7 +293,7 @@ pub async fn serve_https_acme(
         let (tcp, peer) = listener.accept().await?;
         let challenge_cfg = challenge_cfg.clone();
         let app_cfg = app_cfg.clone();
-        let state = state.clone();
+        let app = app.clone();
 
         tokio::spawn(async move {
             let acceptor = LazyConfigAcceptor::new(Acceptor::default(), tcp.compat());
@@ -305,7 +308,14 @@ pub async fn serve_https_acme(
                     match handshake.into_stream(app_cfg).await {
                         Ok(tls_stream) => {
                             let io = TokioIo::new(tls_stream.compat());
-                            let svc = service_fn(move |req| handle_request(req, state.clone()));
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                let app = app.clone();
+                                async move {
+                                    let mut axum_req = req.map(Body::new);
+                                    axum_req.extensions_mut().insert(ConnectInfo(peer));
+                                    app.oneshot(axum_req).await
+                                }
+                            });
                             if let Err(err) = hyper::server::conn::http1::Builder::new()
                                 .serve_connection(io, svc)
                                 .with_upgrades()
@@ -328,18 +338,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cert_domains_cover_apex_www_and_subdomains() {
+    fn cert_domains_cover_apex_auth_www_and_subdomains() {
         assert_eq!(
             compute_cert_domains("example.com", &[]),
-            vec!["example.com"]
+            vec!["auth.example.com", "example.com"]
         );
         assert_eq!(
             compute_cert_domains("example.com", &["www".into()]),
-            vec!["example.com", "www.example.com"]
+            vec!["auth.example.com", "example.com", "www.example.com"]
         );
         assert_eq!(
             compute_cert_domains("example.com", &["notes".into(), "www".into()]),
-            vec!["example.com", "notes.example.com", "www.example.com"]
+            vec![
+                "auth.example.com",
+                "example.com",
+                "notes.example.com",
+                "www.example.com"
+            ]
         );
     }
 
@@ -365,11 +380,9 @@ mod tests {
         let listener = bind_tcp_listener(addr).unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        // Connect over IPv4 loopback
         let c4 = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
         assert!(c4.is_ok(), "dual-stack [::] listener should accept IPv4");
 
-        // Connect over IPv6 loopback (when host has IPv6 loopback)
         if let Ok(c6) = tokio::net::TcpStream::connect(("::1", port)).await {
             drop(c6);
         }

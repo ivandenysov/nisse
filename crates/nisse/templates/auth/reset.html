@@ -1,0 +1,28 @@
+{% extends "auth/base.html" %}
+
+{% block title %}Reset password — {{ domain }}{% endblock %}
+
+{% block content %}
+<h1>Reset password</h1>
+<p class="sub">Choose a new password for <strong>{{ username }}</strong>.</p>
+<noscript>
+  <div class="err">JavaScript is required to verify your browser and reset your password.</div>
+</noscript>
+{% if let Some(err) = error %}
+<div class="err">{{ err }}</div>
+{% endif %}
+<form id="auth-form" method="post" action="/reset/{{ token }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}" autocomplete="off" />
+  <input type="hidden" id="altcha-input" name="altcha" value="" autocomplete="off" />
+  <label for="password">New password (min 12 characters)</label>
+  <input id="password" name="password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required autofocus />
+  <label for="confirm">Confirm new password</label>
+  <input id="confirm" name="confirm" type="password" minlength="12" maxlength="128" autocomplete="new-password" required />
+  <button id="submit-btn" type="submit">Set new password</button>
+  <div id="pow-status" class="hint"></div>
+</form>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ js_src }}" defer></script>
+{% endblock %}

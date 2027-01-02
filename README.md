@@ -4,8 +4,9 @@ Fast, low-RAM, opinionated self-hosted runtime for deploying public single-binar
 
 ## Features (Phase 1 MVP)
 
-- **Single Rust binary** (`nisse`) combining the HTTPS reverse proxy, automatic Let's Encrypt TLS (`rustls-acme` with live SAN reload and `:80` → HTTPS `308` redirect), healthcheck supervisor, SQLite backup/rollback engine, and SSH CLI.
-- **Simple domain routing (`app name === subdomain`)**: app `notes` serves `notes.<domain>`, and the special app slug **`www`** serves the apex `<domain>` while returning a `308 Permanent Redirect` from `www.<domain>` → `<domain>`.
+- **Single Rust binary** (`nisse`) combining the HTTPS reverse proxy, automatic Let's Encrypt TLS (`rustls-acme` with live SAN reload and `:80` → HTTPS `308` redirect), shared authentication (`https://auth.<domain>`), healthcheck supervisor, SQLite backup/rollback engine, and SSH CLI.
+- **Shared authentication & private-by-default apps**: single sign-on across all apps using `Argon2id` (64 MiB + 256-bit host pepper), 30-day sliding sessions, per-IP/subnet rate limiting + adaptive self-hosted Proof-of-Work (`altcha`), CLI-generated one-time invite/reset URLs, and per-user app access grants.
+- **Simple domain routing (`app name === subdomain`)**: app `notes` serves `notes.<domain>`, the reserved `auth` subdomain hosts sign-in/account links (`https://auth.<domain>`), and the special app slug **`www`** serves the apex `<domain>` while returning a `308 Permanent Redirect` from `www.<domain>` → `<domain>`.
 - **Hardened gVisor isolation** (`runsc --platform=systrap --network=none --host-uds=create --directfs=false --oci-seccomp=true`):
   - Runs on any Linux VPS without `/dev/kvm` or Docker.
   - Air-gapped sandboxes (`--network=none`) receive incoming HTTP/WebSocket traffic exclusively over per-app Unix domain sockets (`/run/nisse/app.sock`).
@@ -60,12 +61,16 @@ sudo nisse doctor
 # 2. Start the HTTPS daemon in the background (Let's Encrypt TLS on :443 + HTTP :80 -> HTTPS 308)
 sudo nisse serve --domain example.com
 
-# 3. Pack a static site directory into a single binary and deploy as `www` (apex domain)
+# 3. Create your first admin user (open the printed one-time invite URL in a browser)
+sudo nisse user create --admin
+
+# 4. Pack a static site directory into a single binary and deploy as `www` (make it public)
 nisse-static-site-wrapper ./examples/static-site -o ./blog
 sudo nisse app create www
+sudo nisse config set www access=public
 sudo nisse deploy www ./blog
 
-# 4. Inspect status, logs, and verify the live app
+# 5. Inspect status, logs, and verify the live app
 sudo nisse ps
 curl -i https://example.com/health
 sudo nisse logs www -f
@@ -82,8 +87,13 @@ For `systemd` auto-start across reboots, see [deploy/nisse.service](deploy/nisse
 | `nisse serve --domain D [--foreground]` | Start HTTPS daemon (`:443` Let's Encrypt, `:80` → HTTPS `308`, supervisor, local IPC) |
 | `nisse shutdown` | Stop the background `nisse` daemon and all running app sandboxes |
 | `nisse app create <slug>` / `delete <slug>` | Register or delete an app |
-| `nisse config show <slug>` | View per-app resource limits (`memory_mb`, `cpu_millicores`) |
-| `nisse config set <slug> memory_mb=256 cpu_millicores=500` | Update per-app resource limits |
+| `nisse config show <slug>` | View per-app config (`access`, `memory_mb`, `cpu_millicores`) |
+| `nisse config set <slug> access=public\|private memory_mb=256` | Update app visibility or resource limits |
+| `nisse user create [--admin]` | Generate a single-use 24h invite URL (`https://auth.<domain>/invite/...`) |
+| `nisse user reset-password <username>` | Revoke sessions and generate a single-use 1h password reset URL |
+| `nisse user delete <username>` | Delete user and immediately revoke all sessions |
+| `nisse user list` / `set-admin <username> true\|false` | List users or change admin role |
+| `nisse access grant\|revoke\|list <slug> [username]` | Manage per-user access grants on private apps |
 | `nisse deploy <slug> <binary>` | Snapshot DB, verify `/health` on cloned DB, and cut over |
 | `nisse ps` | Show apps, status, release, RAM, request counts, and URLs |
 | `nisse start\|stop\|restart <slug>` | Control app lifecycle |

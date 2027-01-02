@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::db::{AppRecord, BackupRecord, MetricsSample, ReleaseRecord};
+use crate::db::{AppAccess, AppRecord, BackupRecord, MetricsSample, ReleaseRecord, UserSummary};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -20,6 +20,7 @@ pub enum IpcRequest {
         slug: String,
         memory_mb: Option<u64>,
         cpu_millicores: Option<u64>,
+        access: Option<AppAccess>,
     },
     Deploy {
         slug: String,
@@ -52,6 +53,31 @@ pub enum IpcRequest {
         slug: String,
         backup_id: String,
     },
+    UserCreate {
+        admin: bool,
+    },
+    UserResetPassword {
+        username: String,
+    },
+    UserDelete {
+        username: String,
+    },
+    UserList,
+    UserSetAdmin {
+        username: String,
+        admin: bool,
+    },
+    AccessGrant {
+        slug: String,
+        username: String,
+    },
+    AccessRevoke {
+        slug: String,
+        username: String,
+    },
+    AccessList {
+        slug: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +96,12 @@ pub struct SystemStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenLinkResponse {
+    pub url: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum IpcResponse {
     Ok { message: String },
@@ -80,6 +112,14 @@ pub enum IpcResponse {
     Releases(Vec<ReleaseRecord>),
     Backup(BackupRecord),
     Backups(Vec<BackupRecord>),
+    TokenLink(TokenLinkResponse),
+    User(UserSummary),
+    Users(Vec<UserSummary>),
+    AccessList {
+        slug: String,
+        access: AppAccess,
+        users: Vec<String>,
+    },
     Error { message: String },
 }
 
@@ -93,6 +133,7 @@ mod tests {
         let app = AppRecord {
             slug: "notes".into(),
             status: AppStatus::Running,
+            access: AppAccess::Private,
             active_release_id: Some("rel_1".into()),
             memory_mb: 128,
             cpu_millicores: 500,
@@ -114,6 +155,15 @@ mod tests {
             },
             IpcResponse::App(app),
             IpcResponse::Release(rel),
+            IpcResponse::TokenLink(TokenLinkResponse {
+                url: "https://auth.example.com/invite/abc".into(),
+                expires_at: 100,
+            }),
+            IpcResponse::AccessList {
+                slug: "notes".into(),
+                access: AppAccess::Private,
+                users: vec!["alice".into()],
+            },
             IpcResponse::Error {
                 message: "boom".into(),
             },

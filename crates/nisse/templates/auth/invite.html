@@ -1,0 +1,30 @@
+{% extends "auth/base.html" %}
+
+{% block title %}Create account — {{ domain }}{% endblock %}
+
+{% block content %}
+<h1>Create account</h1>
+<p class="sub">{% if is_admin %}Create your admin account.{% else %}Create your account.{% endif %} ({{ domain }})</p>
+<noscript>
+  <div class="err">JavaScript is required to verify your browser and create an account.</div>
+</noscript>
+{% if let Some(err) = error %}
+<div class="err">{{ err }}</div>
+{% endif %}
+<form id="auth-form" method="post" action="/invite/{{ token }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}" autocomplete="off" />
+  <input type="hidden" id="altcha-input" name="altcha" value="" autocomplete="off" />
+  <label for="username">Username</label>
+  <input id="username" name="username" type="text" minlength="3" maxlength="32" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus />
+  <label for="password">Password (min 12 characters)</label>
+  <input id="password" name="password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required />
+  <label for="confirm">Confirm password</label>
+  <input id="confirm" name="confirm" type="password" minlength="12" maxlength="128" autocomplete="new-password" required />
+  <button id="submit-btn" type="submit">Create account</button>
+  <div id="pow-status" class="hint"></div>
+</form>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ js_src }}" defer></script>
+{% endblock %}
