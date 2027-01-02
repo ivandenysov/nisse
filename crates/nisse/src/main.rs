@@ -1,4 +1,5 @@
 mod auth;
+mod dns;
 mod ipc;
 mod logs;
 mod proxy;
@@ -257,6 +258,13 @@ async fn main() -> Result<()> {
             paths.ensure_base_dirs()?;
             if !foreground {
                 return spawn_daemon(&paths, &domain, bind, acme_staging).await;
+            }
+
+            // When run directly in foreground (e.g. systemd / manual), warn once if DNS is not ready yet.
+            if std::env::var_os("NISSE_DAEMON_CHILD").is_none() {
+                if let Some(warning) = dns::check_domain_dns(&domain, bind).await {
+                    eprint!("{warning}");
+                }
             }
 
             // Record daemon PID for `nisse shutdown`
@@ -747,7 +755,8 @@ async fn spawn_daemon(
     if acme_staging {
         cmd.arg("--acme-staging");
     }
-    cmd.stdin(std::process::Stdio::null())
+    cmd.env("NISSE_DAEMON_CHILD", "1")
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log_out))
         .stderr(std::process::Stdio::from(log_err));
 
@@ -775,6 +784,9 @@ async fn spawn_daemon(
         if send_ipc(paths, &IpcRequest::Status).await.is_ok() {
             println!("nisse daemon started (pid {pid}, https://{domain})");
             println!("  logs: {}", log_path.display());
+            if let Some(warning) = dns::check_domain_dns(domain, bind).await {
+                eprint!("{warning}");
+            }
             return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
